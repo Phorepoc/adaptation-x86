@@ -1,0 +1,8 @@
+  [xboot] CPUs (MADT) = 00000004
+0:Init: cpu=0 APICID=00000000 ss=c8005f40
+K:Init: cpu=1 APICID=00000001 ss=c8006340
+1:A::Init2AP()
+K:Init: cpu=2 APICID=00000002 ss=c8006740
+2:A::Init2AP()
+K:Init: cpu=3 APICID=00000003 ss=c8006b40
+3:A::Init2AP()

@@ -21,6 +21,7 @@
 #include <kernel/kernboot.h>
 #include <mmboot.h>
 #include <x86boot.h>
+#include "board/xk_board.h"
 
 typedef TUint32 TEntry;				// an IA-32 page-directory or page-table entry
 
@@ -150,6 +151,84 @@ static TUint32 RamTopFromMultiboot(TUint32 aInfo)
 	return 0x100000u + (mbi[2]<<10);
 	}
 
+
+/******************************************************************************
+ * Application processors. The 2010 kernel side is complete (nkernsmp/x86/nccpu.cpp NKern::BootAP: SApInitInfo at
+ * KApBootPage, INIT + STARTUP IPIs with vector KApBootPage>>12, _ApMain wants edi = &SApInitInfo); the real-mode
+ * start code in SApInitInfo::iCode came from the bootstrap, which the 2010 drop does not ship. This is it: from
+ * CS:IP = 0C00:0000, load the temporary GDT BootAP copied, take CR4/CR3/CR0 (PE+PG at once) from the block, far-jump
+ * into the 32-bit half at its identity address, mark the block (KBootFlagMagic: _ApMain decrements it and the boot
+ * CPU waits for Magic-1) and continue at iRgs.iEip = _ApMain. Copied to physical KApBootPage once, here; the variant
+ * keeps 0xC000-0xFFFF identity-mapped in the kernel's page directory (ApPt below).
+ ******************************************************************************/
+extern "C" __attribute__((naked)) void XkApStart()
+	{
+	__asm__ __volatile__(
+		".code16\n"
+		"1:\n"
+		"cli\n"
+		"mov ax, cs\n"
+		"mov ds, ax\n"
+		"lgdt [%c0]\n"
+		"mov eax, [%c1]\n" "mov cr4, eax\n"
+		"mov eax, [%c2]\n" "mov cr3, eax\n"
+		"mov eax, [%c3]\n" "mov cr0, eax\n"
+		".byte 0x66, 0xEA\n"
+		".long %c4 + (2f - 1b)\n"
+		".word %c5\n"
+		".code32\n"
+		"2:\n"
+		"mov eax, %c6\n"
+		"mov ds, eax\n" "mov es, eax\n" "mov ss, eax\n" "mov fs, eax\n" "mov gs, eax\n"
+		"mov edi, %c4\n"
+		"mov dword ptr [edi+%c7], %c8\n"
+		"jmp dword ptr [edi+%c9]\n"
+		".globl XkApStartEnd\n"
+		"XkApStartEnd:\n"
+		:
+		: "i"(_FOFF(SApInitInfo, iTempGdtr)), "i"(_FOFF(SApInitInfo, iCr4)), "i"(_FOFF(SApInitInfo, iCr3)),
+		  "i"(_FOFF(SApInitInfo, iCr0)), "i"(KApBootPage), "i"(RING0_CS), "i"(RING0_DS),
+		  "i"(_FOFF(SApInitInfo, iBootFlag)), "i"(KBootFlagMagic), "i"(_FOFF(SApInitInfo, iRgs.iEip)));
+	}
+extern "C" char XkApStartEnd[];
+
+// The CPUs: the ACPI MADT (the RSDP found by the BIOS-area scan; Multiboot v1 hands no ACPI tag), one type-0 record per
+// enabled local APIC. Returns the APIC ids, boot CPU first; 0 = nothing found (uniprocessor).
+static TUint FindCpus(TUint8* aApicIds, TUint aMax)
+	{
+	const TUint8* rsdp = 0;
+	TUint32 ebda = (TUint32)(*(const TUint16*)0x40E) << 4;
+	const TUint32 ranges[2][2] = { { ebda, ebda + 1024 }, { 0xE0000u, 0x100000u } };
+	for (TInt r = 0; r < 2 && !rsdp; ++r)
+		for (TUint32 a = ranges[r][0]; a && a < ranges[r][1]; a += 16)
+			if (*(const TUint32*)a == 0x20445352u && *(const TUint32*)(a+4) == 0x20525450u)	// "RSD PTR "
+				{ rsdp = (const TUint8*)a; break; }
+	if (!rsdp)
+		return 0;
+	const TUint32* rsdt = (const TUint32*)*(const TUint32*)(rsdp+16);
+	if (!rsdt || rsdt[0] != 0x54445352u)							// "RSDT"
+		return 0;
+	TUint32 bsp;
+	{ TUint32 a=1,b,c,d; __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); bsp = b>>24; }
+	TUint n = 0;
+	for (TUint i=0; i<(rsdt[1]-36)/4; ++i)
+		{
+		const TUint8* t = (const TUint8*)rsdt[9+i];
+		if (*(const TUint32*)t != 0x43495041u)						// "APIC"
+			continue;
+		TUint32 len = *(const TUint32*)(t+4);
+		aApicIds[n++] = (TUint8)bsp;
+		for (TUint32 o=44; o+2<=len && n<aMax; o+=t[o+1])
+			{
+			if (t[o+1]<2)
+				break;
+			if (t[o]==0 && (*(const TUint32*)(t+o+4) & 1) && t[o+3]!=bsp)
+				aApicIds[n++] = t[o+3];
+			}
+		break;
+		}
+	return n;
+	}
 extern "C" void kmain(TUint32 aMultibootInfo)
 	{
 	outb(0x3F9,0); outb(0x3FB,0x80); outb(0x3F8,1); outb(0x3F9,0); outb(0x3FB,3); outb(0x3FA,0xC7);
@@ -374,6 +453,29 @@ extern "C" void kmain(TUint32 aMultibootInfo)
 	sp.iKernelLimit = rh.iKernelLimit;
 	sp.iRomHeaderPhys = romPhys;
 	{ TUint32 a=1,b,c,d; __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); sp.iCpuId = d; }
+
+	// ---- application processors (XkApStart above): the start code at KApBootPage, the BIOS warm-reset vector page at
+	// KApTrampolinePageLin (BootAP writes 0x467), a page table keeping KApBootPage..+16K identity-mapped once the
+	// variant drops the boot window (sp.iReserved[KXkSuperApPt]), and the CPUs from the MADT.
+	{
+	MapContiguous(KApTrampolinePageLin, 0, KPageSize, KPermKernel);
+	const TUint32 n = (TUint32)(XkApStartEnd - (char*)&XkApStart);
+	for (TUint32 i = 0; i < n; ++i)
+		((volatile TUint8*)KApBootPage)[i] = ((const TUint8*)&XkApStart)[i];
+	// the page table is the last of the four start pages (low memory, outside the RAM bank: never reallocated; a bank
+	// page that nothing maps would be handed out again by the RAM allocator)
+	TEntry* apPt = (TEntry*)(KApBootPage + 0x3000);
+	Zero((TUint32)apPt, KPageSize);
+	for (TUint32 a = KApBootPage; a < KApBootPage + 0x4000; a += KPageSize)
+		apPt[a >> KPageShift] = a | KPermKernel;
+	sp.iReserved[KXkSuperApPt] = (TInt)apPt;
+	TUint8 ids[KXkMaxCpus];
+	TUint cpus = FindCpus(ids, KXkMaxCpus);
+	sp.iReserved[KXkSuperCpuCount] = cpus;
+	for (TUint i = 0; i < cpus; ++i)
+		((TUint8*)&sp.iReserved[KXkSuperApicIds])[i] = ids[i];
+	Trace("CPUs (MADT)", cpus);
+	}
 
 	// ---- the GDT at the start of the CPU page (bootcpu.asm SetupGDT): null, ring-0 code/data, ring-3 code/data
 	// limited to KUserMemoryLimit (flexible model); the TSS slots (one per CPU) are the kernel's.

@@ -11,6 +11,7 @@
 #include <ncern.h>
 #include <nk_priv.h>
 #include <x86.h>
+#include "xk_board.h"
 
 static inline void outb(TUint16 aPort, TUint8 aVal) { __asm__ __volatile__("out dx, al" : : "d"(aPort), "a"(aVal)); }
 static inline TUint8 inb(TUint16 aPort) { TUint8 v; __asm__ __volatile__("in al, dx" : "=a"(v) : "d"(aPort)); return v; }
@@ -133,10 +134,14 @@ static TInt InitialTime()
 
 // The bootstrap's 4 MiB identity window (PDE 0 of the kernel page directory) is only needed across the switch to
 // paging; drop it so a NULL access faults.
-static void UnmapIdentityWindow()
+static void SetLowWindow(TBool aApPages)
 	{
 	volatile TUint32* pd = (volatile TUint32*)KPageDirectoryBase;
-	pd[0] = 0;
+	// aApPages: only the AP start pages (xboot.cpp: KApBootPage..+16K, identity) where the 4 MiB boot window was --
+	// set when A::InitAPs asks for the CPUs (GetCpuBootData), just before NKern::BootAP writes them
+	const TUint32 apPt = (TUint32)TheSuperPage().iReserved[KXkSuperApPt];
+	pd[0] = (aApPages && apPt) ? (apPt | KPdePtePresent | KPdePteWrite) : 0;
+	__KTRACE_OPT(KBOOT, Kern::Printf("xk: low window %d: AP page table %08x, pd[0] = %08x", aApPages, apPt, pd[0]));
 	__asm__ __volatile__("mov eax, cr3\n" "mov cr3, eax\n" : : : "eax", "memory");
 	}
 
@@ -156,14 +161,23 @@ public:
 	virtual TMachineStartupType StartupReason()				{ return EStartupColdReset; }
 	virtual void Init1()
 		{
-		UnmapIdentityWindow();
+		SetLowWindow(EFalse);
 		SetUncachedBlocks();
 		X86::SetIrqHandler((TLinAddr)&XkIrqDispatch);
 		TInt r = NKern::InterruptInit(KTickIrq, NKern::EIrqInit_RisingEdge, KIrqBaseVector + KTickIrq, KTickIrq);
 		__KTRACE_OPT(KBOOT, Kern::Printf("xk: tick irq init -> %d", r));
 		Kern::SetInitialTimeHandler(InitialTime);
 		}
-	virtual void GetCpuBootData(SCpuBootData* aInfo)		{ aInfo[0].iPresent = 1; }
+	virtual void GetCpuBootData(SCpuBootData* aInfo)
+		{
+		// the CPUs xboot.cpp found in the ACPI MADT (boot CPU first); none found = the boot CPU alone
+		const TInt n = TheSuperPage().iReserved[KXkSuperCpuCount];
+		const TUint8* ids = (const TUint8*)&TheSuperPage().iReserved[KXkSuperApicIds];
+		SetLowWindow(ETrue);
+		aInfo[0].iPresent = 1;
+		for (TInt i = 0; i < n && i < KXkMaxCpus; ++i)
+			{ aInfo[i].iPresent = 1; aInfo[i].iAPICID = ids[i]; }
+		}
 	virtual void Init2AP()									{}
 	virtual void Init3()									{ StartTick(); }
 	virtual void DebugOutput(TUint aChar)					{ DebugOutputChar(aChar); }
