@@ -12,3 +12,11 @@ const TInt KXkSuperCpuCount = 2;			// CPUs found in the MADT, 0 = none (uniproce
 const TInt KXkSuperApicIds = 3;				// [3..4]: their local APIC ids as bytes, boot CPU first
 
 #endif
+
+// the linear framebuffer (xk_fb.cpp: QEMU std-vga / Bochs DISPI found on PCI), as the amd64 board's super page
+// words for GRUB's; iReserved[KXkSuperFbPhys] == 0 = none (VGA text)
+const TInt KXkSuperFbPhys   = 16;
+const TInt KXkSuperFbPitch  = 17;
+const TInt KXkSuperFbWidth  = 18;
+const TInt KXkSuperFbHeight = 19;
+const TInt KXkSuperFbFormat = 20;		// bits per pixel | (1 = direct RGB) << 8

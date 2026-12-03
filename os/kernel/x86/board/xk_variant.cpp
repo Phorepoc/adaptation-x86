@@ -195,6 +195,7 @@ private:
 static DXkVariant TheVariant;
 static SVariantInterfaceBlock TheVib;
 
+extern TUint32 XkTscPerMs;				// xk_fb.cpp (the display flusher's clock)
 extern "C" TInt XkVariantEntry(TInt)
 	{
 	return 1;						// bit 0: also call VariantInitialise(1) -> the interface block
@@ -243,6 +244,7 @@ extern "C" TAny* XkVariantInitialise(TInt aMode)
 		CalibrateClocks(apicHz, tscHz);
 		TheVib.iMaxCpuClock = tscHz;
 		TheVib.iTimestampFreq = (TUint32)tscHz;
+		XkTscPerMs = (TUint32)(tscHz / 1000);
 		TheVib.iMaxTimerClock = apicHz;
 		__KTRACE_OPT(KBOOT, Kern::Printf("xk: local APIC timer input %u Hz, TSC %u kHz", apicHz, (TUint32)(tscHz / 1000)));
 		return &TheVib;

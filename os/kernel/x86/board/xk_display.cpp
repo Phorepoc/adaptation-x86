@@ -1,30 +1,141 @@
 // Copyright The Phorepoc Authors
 // SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 
-// xk_display.cpp -- the Phorepoc i686 board's display HAL (EHalGroupDisplay), VGA text only.
-// The user side is the 2010 source, unmodified: drivers/edisp/epoc/generic/wd_generic.cpp picks, under __X86__,
-// HAL::Get(EDisplayMode) == 0 -> epoc/vga/vgatext.cpp, which takes UserSvr::ScreenInfo().iScreenAddress as the base of
-// the VGA window at physical 0xA0000 and writes its 80x25 cells at +0x18000 (physical 0xB8000). The window is mapped
-// user-RW, as the Syborg board maps its panel (svpframebuffer.cpp: DPlatChunkHw::New(.., EMapAttrUserRw|..)).
+// xk_display.cpp -- the Phorepoc IA-32 board (from the amd64 board)'s display HAL (EHalGroupDisplay). X4.18.
+// Ours: the 2010 drop has no x86 baseport, so this is the board side of a contract whose user
+// side IS in the source, unmodified -- drivers/edisp/epoc/generic/wd_generic.cpp:
+//
+//   CScreenDriver::New()  `#ifdef __X86__`: HAL::Get(EDisplayMode) == 0 -> NewScreenDriverVgaText()
+//                          (epoc/vga/vgatext.cpp: UserSvr::ScreenInfo(), 80x25 cells written at
+//                          iScreenAddress+0x18000, i.e. physical 0xB8000 through the 0xA0000
+//                          window); any other mode -> CScreenDriverTemplate, a framebuffer driver
+//                          that renders the console into EDisplayMemoryAddress itself.
+//
+// Two modes, then:
+//   0  VGA text        the 128K VGA window at physical 0xA0000, mapped user-RW
+//   1  linear 32 bpp   the framebuffer GRUB set up for boot.S's multiboot2 request (xboot.cpp
+//                      records it in the super page, xk_board.h), mapped user-RW
+// The current mode is 1 whenever GRUB gave us a framebuffer (then the VGA is in a graphics mode
+// and text-mode writes would be invisible), else 0. Mapping the panel user-RW is what the Syborg
+// board does too (svpframebuffer.cpp: DPlatChunkHw::New(.., EMapAttrUserRw|..)).
 #include <kernel/kern_priv.h>
 #include <videodriver.h>
+#include "xk_board.h"
 
 static const TPhysAddr KVgaWindowPhys = 0xA0000;
 static const TInt KVgaWindowSize = 0x20000;
-static DPlatChunkHw* TheVgaChunk;
-static TInt TheDisplayState = 1;
 
-static void ModeInfo(TVideoInfoV01& a)
+static DPlatChunkHw* TheVgaChunk;
+static DPlatChunkHw* TheFbChunk;
+struct SFb { TUint32 iPhys, iPitch, iWidth, iHeight, iBpp, iRgb; };
+static SFb TheFb;
+static TInt TheMode;
+static TInt TheDisplayState = 1;			// on
+// The lights, as the A64 display driver's: display state off = the backlight at its floor (dim); EDisplayHalSetBacklightOn 0
+// = the screensaver's display off (dark), cleared by any display-on. A PC has no backlight: the flusher shades what it copies
+// (LightsChanged, Shade below; without the shadow -- a fast 1:1 framebuffer -- the picture stays lit).
+static TBool TheBacklightOff;
+static void LightsChanged();
+
+static TLinAddr ScreenAddress();			// X4.23: the shadow screen, when there is one
+static TInt ScreenPitch();
+static TInt DisplayMemoryHandle(TAny* a1);	// EDisplayHalGetDisplayMemoryHandle (NGA): a chunk over the shadow screen
+
+// X4.26: the SCREEN the HAL reports may be a centred sub-rectangle of the framebuffer -- S60's
+// layout packs exist for phone resolutions (nHD 360x640), not for 1024x768. make_ekern.sh
+// SCREEN=WxH -> XK_SCREEN_W/H; 0 = the whole framebuffer. Same pitch, so only the base moves.
+#ifndef XK_SCREEN_W
+#define XK_SCREEN_W 0
+#define XK_SCREEN_H 0
+#endif
+// X4.35: pixel doubling. A phone screen (360x640) is a postage stamp on a modern monitor, and S60's
+// layouts are fixed-resolution, so the software keeps its nHD screen and the DISPLAY scales it: each
+// screen pixel is an NxN block of the framebuffer -- a panel with bigger pixels, the way a 2x "retina"
+// panel runs legacy content. The scaling lives in the shadow-screen flusher (X4.23), which already
+// copies every change to the framebuffer, so it costs nothing where nothing changes. make_ekern.sh
+// SCALE=n -> XK_SCALE (and asks GRUB for a framebuffer that big); 0 = the largest integer that fits.
+#ifndef XK_SCALE
+#define XK_SCALE 0
+#endif
+// Dynamic resolution (make_ekern.sh DYNRES=1, SCREEN=WxH = the largest screen). The shadow screen is the
+// WSERV "physical" screen at its maximum size (the HAL reports it, address and pitch never change); what the
+// display shows is its top-left XkActiveW x XkActiveH, and a host window resize (or HAL 0x7102) changes THAT
+// together with the real DISPI framebuffer mode. WSERV takes the new size at run time through its own screen-mode
+// attributes. Without DYNRES the active size is the screen size.
+#ifndef XK_FB_SHADOW
+#define XK_FB_SHADOW -1						// make_ekern.sh FBSHADOW: -1 = measure and decide
+#endif
+#ifndef XK_DYNRES
+#define XK_DYNRES 0
+#endif
+enum { EDisplayHalPhoreActive = 0x7101, EDisplayHalPhoreRequest = 0x7102, EDisplayHalPhoreRotate = 0x7103 };
+// Display rotation (a monitor or a VM window can turn, a phone panel cannot): WSERV draws a rotated screen mode into the
+// shadow screen rotated (the board's draw device, CFbsDrawDevice::SetOrientation), and that draw device tells the display
+// its orientation through EDisplayHalPhoreRotate (CFbsDrawDevice::TOrientation: 0 normal, 1 rotated 90, 3 rotated 270).
+// The display then turns its own mode (the framebuffer becomes the shadow's height x width) and the flusher copies the
+// shadow turned back, so the picture is upright in a window of the mode's shape. The shadow, WSERV's address, pitch and
+// size never change; the pointer is mapped back into shadow pixels (XkFbToScreen).
+TInt XkScreenW, XkScreenH;				// what the HAL reports (the i8042 mouse area follows it)
+TInt XkRot;								// the shadow's orientation as the display undoes it: 0, 1 or 3
+static TInt TheRotWanted;
+static inline TInt DispW() { return XkRot ? XkScreenH : XkScreenW; }		// the screen as the display shows it
+static inline TInt DispH() { return XkRot ? XkScreenW : XkScreenH; }
+void XkDisplayRequestMode(TInt aW, TInt aH);
+TInt XkActiveW, XkActiveH;				// the part of it that is on the display (the whole of it unless XK_DYNRES)
+static TInt TheDisplayGen;					// counts the active-size changes (clients poll it)
+// The shadow screen's words per line: rows padded to 64 bytes, as the real S^3 hardware lays them out (the HAL
+// there reports 1472 bytes for 360-px rows); games that write ScreenInfo memory assume that stride (SkyForce: 368 px)
+static inline TInt ScreenWpl() { return (XkScreenW + 15) & ~15; }
+TInt XkScale = 1;							// framebuffer pixels per screen pixel, each way
+TInt XkScreenOx, XkScreenOy;				// framebuffer pixel of the screen's (0,0)
+TInt XkFbW, XkFbH;						// the framebuffer, in its own pixels
+static TInt TheScreenOffset;				// bytes from the framebuffer base to the screen's (0,0)
+
+static TInt ModeInfo(TInt aMode, TVideoInfoV01& a)
 	{
+	// the generic screen driver (scnew.cpp DeviceOrientationsAvailable/SetDeviceOrientation) queries the flipped (90/270 degree)
+	// surface with the in-value  mode | EHalFlippedFlag (0x80000000); without this a landscape game's direct screen access
+	// device is refused ('Feature is not supported'). Same rule as the ARM board's display HAL.
+	const TBool flipped = (TUint32)aMode & 0x80000000u;
+	aMode = (TInt)((TUint32)aMode & 0x7fffffffu);
 	memclr(&a, sizeof(a));
-	a.iSizeInPixels.iWidth = 80;	a.iSizeInPixels.iHeight = 25;		// text cells
-	a.iSizeInTwips.iWidth = 80*120;	a.iSizeInTwips.iHeight = 25*240;
-	a.iIsMono = EFalse;
-	a.iIsPalettized = ETrue;
-	a.iBitsPerPixel = 16;			// a cell = character + attribute
-	a.iOffsetToFirstPixel = 0x18000;
-	a.iOffsetBetweenLines = 160;
-	a.iDisplayMode = 0;
+	a.iIsPixelOrderRGB = ETrue;
+	a.iIsPixelOrderLandscape = ETrue;
+	a.iDisplayMode = aMode;
+	if (aMode == 0)
+		{
+		a.iSizeInPixels.iWidth = 640;			// 80x25 cells of 8x16
+		a.iSizeInPixels.iHeight = 400;
+		a.iIsPalettized = ETrue;
+		a.iBitsPerPixel = 4;
+		a.iVideoAddress = TheVgaChunk ? TheVgaChunk->LinearAddress() + 0x18000 : 0;
+		a.iOffsetBetweenLines = 160;
+		}
+	else if (aMode == 1 && TheFbChunk)
+		{
+		a.iSizeInPixels.iWidth = XkScreenW;
+		a.iSizeInPixels.iHeight = XkScreenH;
+		a.iIsPalettized = EFalse;
+		a.iBitsPerPixel = TheFb.iBpp;
+		a.iVideoAddress = ScreenAddress();
+		a.iOffsetBetweenLines = ScreenPitch();
+		}
+	else
+		return KErrArgument;
+	// the physical size: a 3.5" 640x360 phone panel's density = 210 dpi = 1440/210 = 48/7 twips per pixel
+	// (43 x 77 mm). Was 15 (96 dpi, a desktop monitor): Qt converts point sizes with it (S4.4c: Orbit's default
+	// 7 pt font came out 9 px instead of ~20)
+	a.iSizeInTwips.iWidth = a.iSizeInPixels.iWidth * 48 / 7;
+	a.iSizeInTwips.iHeight = a.iSizeInPixels.iHeight * 48 / 7;
+	if (flipped)
+		{
+		TInt pw = a.iSizeInPixels.iWidth, ph = a.iSizeInPixels.iHeight;
+		a.iSizeInPixels.iWidth = ph; a.iSizeInPixels.iHeight = pw;
+		TInt tw = a.iSizeInTwips.iWidth, th = a.iSizeInTwips.iHeight;
+		a.iSizeInTwips.iWidth = th; a.iSizeInTwips.iHeight = tw;
+		a.iOffsetBetweenLines = ph * (a.iBitsPerPixel / 8);
+		}
+	return KErrNone;
 	}
 
 static TInt DisplayHal(TAny*, TInt aFunction, TAny* a1, TAny* a2)
@@ -34,48 +145,802 @@ static TInt DisplayHal(TAny*, TInt aFunction, TAny* a1, TAny* a2)
 	case EDisplayHalScreenInfo:
 		{
 		TPckgBuf<TScreenInfoV01> v;
+		TVideoInfoV01 vi;
+		ModeInfo(TheMode, vi);
 		v().iWindowHandleValid = EFalse;
 		v().iWindowHandle = NULL;
-		v().iScreenAddressValid = TheVgaChunk != NULL;
-		v().iScreenAddress = TheVgaChunk ? (TAny*)TheVgaChunk->LinearAddress() : NULL;
-		v().iScreenSize.iWidth = 80;  v().iScreenSize.iHeight = 25;
+		// vgatext.cpp adds 0x18000 to this: in mode 0 it is the base of the 0xA0000 window
+		DPlatChunkHw* c = TheMode ? TheFbChunk : TheVgaChunk;
+		v().iScreenAddressValid = c != NULL;
+		v().iScreenAddress = !c ? NULL : TheMode ? (TAny*)ScreenAddress() : (TAny*)c->LinearAddress();
+		v().iScreenSize = vi.iSizeInPixels;
 		Kern::InfoCopy(*(TDes8*)a1, v);
 		return KErrNone;
 		}
 	case EDisplayHalMode:
-		{ TInt m = 0; kumemput32(a1, &m, sizeof(m)); return KErrNone; }
+		kumemput32(a1, &TheMode, sizeof(TheMode));
+		return KErrNone;
 	case EDisplayHalModeCount:
-		{ TInt n = 1; kumemput32(a1, &n, sizeof(n)); return KErrNone; }
-	case EDisplayHalSetMode:
-		return (TInt)(TLinAddr)a1 == 0 ? KErrNone : KErrArgument;
-	case EDisplayHalCurrentModeInfo:
-	case EDisplayHalSpecifiedModeInfo:
 		{
-		TPckgBuf<TVideoInfoV01> v;
-		ModeInfo(v());
-		Kern::InfoCopy(*(TDes8*)(aFunction == EDisplayHalCurrentModeInfo ? a1 : a2), v);
+		TInt n = TheFbChunk ? 2 : 1;
+		kumemput32(a1, &n, sizeof(n));
+		return KErrNone;
+		}
+	case EDisplayHalSetMode:
+		{
+		TInt m = (TInt)a1;
+		if (m != 0 && !(m == 1 && TheFbChunk))
+			return KErrArgument;
+		TheMode = m;
+		return KErrNone;
+		}
+	case EDisplayHalColors:
+		{
+		TInt n = TheMode ? (1 << 24) : 16;
+		kumemput32(a1, &n, sizeof(n));
 		return KErrNone;
 		}
 	case EDisplayHalState:
 		kumemput32(a1, &TheDisplayState, sizeof(TheDisplayState));
 		return KErrNone;
 	case EDisplayHalSetState:
-		TheDisplayState = (TInt)(TLinAddr)a1 ? 1 : 0;
+		TheDisplayState = a1 ? 1 : 0;
+		if (TheDisplayState)
+			TheBacklightOff = EFalse;								// lights on = out of the screensaver's display off
+		LightsChanged();
+		return KErrNone;
+	case EDisplayHalSetBacklightOn:									// HAL EBacklightState (the screensaver's display off)
+		TheBacklightOff = !a1;
+		LightsChanged();
+		return KErrNone;
+	case EDisplayHalBacklightOn:
+		{
+		TInt v = !TheBacklightOff;
+		kumemput32(a1, &v, sizeof(v));
+		return KErrNone;
+		}
+	case EDisplayHalCurrentModeInfo:
+	case EDisplayHalSpecifiedModeInfo:
+		{
+		TInt mode = TheMode;
+		if (aFunction == EDisplayHalSpecifiedModeInfo)
+			{
+			kumemget32(&mode, a1, sizeof(mode));
+			a1 = a2;
+			}
+		TPckgBuf<TVideoInfoV01> v;
+		TInt r = ModeInfo(mode, v());
+		if (r == KErrNone)
+			Kern::InfoCopy(*(TDes8*)a1, v);
+		return r;
+		}
+	case EDisplayHalPhoreActive:
+		{
+		TInt v[3] = { XkActiveW, XkActiveH, TheDisplayGen };
+		kumemput32(a1, v, sizeof(v));
+		return KErrNone;
+		}
+	case EDisplayHalPhoreRequest:
+		XkDisplayRequestMode((TInt)a1, (TInt)a2);
+		return KErrNone;
+	case EDisplayHalPhoreRotate:
+		{
+		extern void XkDisplayRotate(TInt aOrientation);
+		XkDisplayRotate((TInt)a1);
+		return KErrNone;
+		}
+	case EDisplayHalGetDisplayMemoryHandle:
+		return DisplayMemoryHandle(a1);
+	case EDisplayHalWsRegisterSwitchOnScreenHandling:
+	case EDisplayHalWsSwitchOnScreen:
 		return KErrNone;
 	default:
 		return KErrNotSupported;
 		}
 	}
 
-// From the board extension's second init (xk_variant.cpp): the kernel heap and chunk services are up.
+// ---- X4.23: measure the framebuffer, and shadow it when it is slow ---------------------------------
+//
+// Boot-time bandwidth probe, timed with the TSC (calibrated against the PIT with the local-APIC timer,
+// xk_irq.cpp) -- NOT the system tick, which VirtualBox-on-Hyper-V ("NEM") stops delivering while a
+// vCPU runs a long loop (measured: 0 ticks over ~25 s). A fixed amount of work per test, so bounded.
+//   QEMU (TCG):              framebuffer = RAM speed, ~3.6 GB/s write, ~7 GB/s read
+//   VirtualBox 7.2 on NEM:   framebuffer ~100x slower than RAM (guest VRAM accesses are emulated)
+extern TUint32 XkTscPerMs;				// xk_irq.cpp
+static inline TUint64 Rdtsc()
+	{ TUint32 lo, hi; __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi)); return (TUint64)hi<<32 | lo; }
+
+// MB/s for writes, reads and an in-buffer copy (what a console scroll is) over aBytes, aPasses times
+static void Bandwidth(const char* aWhat, volatile TUint32* aBuf, TInt aBytes, TInt aPasses, TUint32* aMBs)
+	{
+	const TInt words = aBytes / 8;					// two halves: copy src/dst
+	TUint32 sum = 0;
+	for (TInt test=0; test<3; ++test)
+		{
+		const TUint64 t0 = Rdtsc();
+		for (TInt pass=0; pass<aPasses; ++pass)
+			{
+			if (test == 0)
+				for (TInt i=0; i<words*2; ++i) aBuf[i] = i;
+			else if (test == 1)
+				for (TInt i=0; i<words*2; ++i) sum += aBuf[i];
+			else
+				for (TInt i=0; i<words; ++i) aBuf[words+i] = aBuf[i];
+			}
+		const TUint64 cycles = Rdtsc() - t0;
+		const TUint64 kb = (TUint64)aPasses * ((test == 2 ? aBytes/2 : aBytes) >> 10);
+		const TUint64 us = XkTscPerMs ? cycles * 1000 / XkTscPerMs : 0;
+		aMBs[test] = us ? (TUint32)(kb * 1000 / us) : 0;			// KB/ms = MB/s
+		}
+	Kern::Printf("[display] bandwidth %s: write %d MB/s, read %d MB/s, copy %d MB/s", aWhat, aMBs[0], aMBs[1], aMBs[2]);
+	(void)sum;
+	}
+
+
+// The shadow: WSERV/scdv draw into cached RAM that the HAL reports as the screen (TheScreen: exactly the
+// screen, XkScreenW x XkScreenH, pitch W*4), and a flusher -- an LCD controller's DMA, in software --
+// copies what changed to the framebuffer every KFlushMs, each screen pixel as an XkScale-square block at
+// (XkScreenOx, XkScreenOy). What the framebuffer holds is mirrored in TheMirror (screen-sized), so
+// finding a change never READS the framebuffer (a console scroll is a read of the whole screen: the worst
+// case there is). Per row, the first..last differing 32-bit word span is copied. The cost is two RAM
+// scans of the screen per flush.
+static const TInt KFlushMs = 20;
+static DPlatChunkHw* TheScreenChunk;		// user-RW, cached: what the HAL hands out in shadow mode
+static TUint32* TheScreen;
+static TPhysAddr TheScreenPhys;				// the shadow's pages (EDisplayHalGetDisplayMemoryHandle commits a chunk over them)
+static TInt TheScreenBytes;
+static DMutex* TheMemMutex;				// serialises the first EDisplayHalGetDisplayMemoryHandle calls (made with the shadow)
+static TUint32* TheMirror;					// supervisor copy of what the framebuffer shows of the screen
+static TDfcQue* TheFlushQ;
+static TUint32 TheFlushes, TheFlushedRows;
+
+// The VMware SVGA II adapter (VirtualBox VMSVGA, VMware; xk_vmwsvga.cpp): the mode is set through its registers and every change of
+// the framebuffer is reported with SVGA_CMD_UPDATE (the host window repaints only what it is told about). TheSvga: that device drives
+// the display; otherwise the Bochs DISPI registers (QEMU std-vga, VirtualBox VBoxVGA) take the modes and the host scans the whole framebuffer.
+TBool XkSvgaProbe();
+TBool XkSvgaSetMode(TInt aW, TInt aH, TInt& aPitch, TUint32& aFbPhys, TUint32 aExpectPhys);
+TBool XkSvgaUpdate(TInt aX, TInt aY, TInt aW, TInt aH);
+void XkSvgaStats(TUint32& aSent, TUint32& aDropped, TUint32& aFullWaits, TBool& aDrained);
+static TBool TheSvga;
+
+// the framebuffer rectangle written since the last SVGA_CMD_UPDATE (framebuffer pixels, x1/y1 exclusive); x0 > x1 = nothing
+static TInt TheDirtyX0 = 1, TheDirtyY0 = 1, TheDirtyX1 = 0, TheDirtyY1 = 0;
+static void MarkDirty(TInt aX0, TInt aY0, TInt aX1, TInt aY1)
+	{
+	aX0 = Max(aX0, 0);  aY0 = Max(aY0, 0);
+	aX1 = Min(aX1, (TInt)TheFb.iWidth);  aY1 = Min(aY1, (TInt)TheFb.iHeight);
+	if (aX0 >= aX1 || aY0 >= aY1)
+		return;
+	if (TheDirtyX0 > TheDirtyX1)
+		{ TheDirtyX0 = aX0;  TheDirtyY0 = aY0;  TheDirtyX1 = aX1;  TheDirtyY1 = aY1;  return; }
+	TheDirtyX0 = Min(TheDirtyX0, aX0);  TheDirtyY0 = Min(TheDirtyY0, aY0);
+	TheDirtyX1 = Max(TheDirtyX1, aX1);  TheDirtyY1 = Max(TheDirtyY1, aY1);
+	}
+// one UPDATE for everything marked; if the FIFO has no room the rectangle stays marked and goes out with the next flush's
+static void SendDirty()
+	{
+	if (!TheSvga || TheDirtyX0 > TheDirtyX1)
+		return;
+	const TInt x = TheDirtyX0, y = TheDirtyY0, w = TheDirtyX1 - TheDirtyX0, h = TheDirtyY1 - TheDirtyY0;
+	if (XkSvgaUpdate(x, y, w, h))
+		{
+		TheDirtyX0 = 1;  TheDirtyY0 = 1;  TheDirtyX1 = 0;  TheDirtyY1 = 0;
+		static TUint32 lastMs, sent;
+		++sent;
+		const TUint32 ms = (TUint32)(((TUint64)NKern::TickCount() * NKern::TickPeriod()) / 1000);
+		if (sent == 1 || ms - lastMs >= 5000)						// the first, then every 5 s while the screen changes: bounded
+			{
+			lastMs = ms;
+			TUint32 n, dropped, waits;
+			TBool drained;
+			XkSvgaStats(n, dropped, waits, drained);
+			Kern::Printf("[display] svga: UPDATE #%u %dx%d at (%d,%d); sent %u, dropped %u, fifo-full waits %u, fifo drained by the host %d",
+						 sent, w, h, x, y, n, dropped, waits, drained);
+			}
+		}
+	}
+
+static void FlushTimerIsr(TAny*);
+static void FlushDfcFn(TAny*);
+static NTimer TheFlushTimer(FlushTimerIsr, NULL);
+static TDfc TheFlushDfc(FlushDfcFn, NULL, 1);
+static void ModeDfcFn(TAny*);								// X4.45: a host resize, on the same queue
+static TDfc TheModeDfc(ModeDfcFn, NULL, 2);
+static void RotDfcFn(TAny*);								// the display turns (EDisplayHalPhoreRotate), on the same queue
+static TDfc TheRotDfc(RotDfcFn, NULL, 2);
+
+static void FlushTimerIsr(TAny*)
+	{
+	TheFlushDfc.Add();
+	}
+
+// ---- X4.33: a software mouse cursor, composited by the flusher (shadow mode only) --------------------
+// Symbian^3 is a touch UI and draws no pointer; with a mouse (VirtualBox by hand) you would click blind.
+// A hardware cursor in software: the arrow is drawn into the FRAMEBUFFER only -- the shadow (what WSERV
+// drew) and the mirror (what the framebuffer holds of it) never see it -- so the diff logic is unchanged.
+// Each flush: if the pointer moved, the old rectangle is restored from the shadow; if it moved or any
+// row under it was rewritten, the arrow is drawn again. Shown from the first mouse movement on (a touch
+// device's pen never shows it). Positions are FRAMEBUFFER pixels (X4.35: the arrow is not scaled -- it
+// is a host-sized pointer over a magnified screen); -1 hides it again (X4.35: when the mouse is
+// absolute, the host draws its own pointer -- xk_absmouse.cpp).
+static const TInt KCurW = 12, KCurH = 19;
+static const char* const KCursor[KCurH] = {		// X = outline (black), o = fill (white), . = transparent
+	"X...........", "XX..........", "XoX.........", "XooX........", "XoooX.......", "XooooX......",
+	"XoooooX.....", "XooooooX....", "XoooooooX...", "XooooooooX..", "XoooooooooX.", "XooooooXXXXX",
+	"XoooXooX....", "XooXXooX....", "XoX..XooX...", "XX...XooX...", "X.....XooX..", ".......XoX..",
+	"........XX.." };
+// the same arrow as VirtualBox's host pointer shape (xk_absmouse.cpp, X4.81)
+const char* const* XkCursorBitmap(TInt& aW, TInt& aH)
+	{
+	aW = KCurW;
+	aH = KCurH;
+	return KCursor;
+	}
+
+static volatile TInt TheCursorX = -1, TheCursorY = -1;	// framebuffer coordinates; -1 = hidden
+static TInt TheDrawnX = -1, TheDrawnY = -1;				// where the flusher last drew it
+
+void XkSetCursorPos(TInt aX, TInt aY)					// xk_keyboard.cpp, on every pointer move
+	{
+	TheCursorY = aY;
+	TheCursorX = aX;
+	}
+
+// The lights' shade of the picture: 0 = lit, 1 = dim (a quarter), 2 = dark. The HAL says what it wants (LightsChanged);
+// the flusher switches at the start of a pass and repaints everything, so it never mixes two shades in one picture.
+static volatile TInt TheShadeWanted;
+static TInt TheShade;
+static volatile TBool TheFrameAfterWake;			// the frame log: report the first frame after the screen comes on
+static void LightsChanged()
+	{
+	const TInt s = TheBacklightOff ? 2 : TheDisplayState ? 0 : 1;
+	if (s == TheShadeWanted)
+		return;
+	Kern::Printf(s == 2 ? "[EKERN][disp] backlight OFF (screensaver)" : s == 1 ? "[EKERN][disp] blank (backlight dim)" :
+				 "[EKERN][disp] unblank (backlight on)");
+	if (s == 0)
+		TheFrameAfterWake = ETrue;
+	TheShadeWanted = s;
+	}
+static inline TUint32 Shade(TUint32 aP)
+	{
+	return TheShade == 0 ? aP : TheShade == 1 ? (aP & 0xFF000000u) | (aP >> 2 & 0x3F3F3F) : aP & 0xFF000000u;
+	}
+
+// the mirror no longer matches the framebuffer: the next flush repaints everything
+static void MirrorStale()
+	{
+	const TInt n = XkScreenW * XkScreenH;
+	for (TInt i=0; i<n; ++i)
+		TheMirror[i] = ~TheScreen[(i / XkScreenW) * ScreenWpl() + i % XkScreenW];
+	}
+
+// what the framebuffer shows at (aX,aY) without the cursor: the screen's pixel, or the black border
+static inline TUint32 ScreenPixelAt(TInt aX, TInt aY)
+	{
+	const TInt x = aX - XkScreenOx, y = aY - XkScreenOy;
+	if (x < 0 || y < 0)
+		return 0;
+	TInt sx = x / XkScale, sy = y / XkScale;
+	if (sx >= DispW() || sy >= DispH())
+		return 0;
+	if (XkRot == 1)
+		{ const TInt t = sx;  sx = XkScreenW - 1 - sy;  sy = t; }
+	else if (XkRot == 3)
+		{ const TInt t = sx;  sx = sy;  sy = XkScreenH - 1 - t; }
+	return Shade(TheScreen[sy*ScreenWpl() + sx]);
+	}
+
+// the cursor rectangle at framebuffer (aX,aY), clipped: the arrow, or (aDraw false) what is under it
+static void CursorRect(volatile TUint32* aFb, TInt aWpl, TInt aX, TInt aY, TBool aDraw)
+	{
+	MarkDirty(aX, aY, aX + KCurW, aY + KCurH);
+	for (TInt r=0; r<KCurH; ++r)
+		{
+		const TInt y = aY + r;
+		if (y < 0 || y >= (TInt)TheFb.iHeight)
+			continue;
+		for (TInt c=0; c<KCurW; ++c)
+			{
+			const TInt x = aX + c;
+			if (x < 0 || x >= (TInt)TheFb.iWidth)
+				continue;
+			const char p = aDraw ? KCursor[r][c] : '.';
+			aFb[y*aWpl + x] = p == 'X' ? 0xFF000000u : p == 'o' ? 0xFFFFFFFFu : ScreenPixelAt(x, y);
+			}
+		}
+	}
+
+// FRAME LOG (as the A64 display driver's): each flush that changed something is a frame -- its white and black share on
+// a sample grid (every 8th row, every 16th pixel of the shadow) and a checksum; a line for a frame that is mostly white
+// right after one that was not, the counters with the flush statistics. phone_gate.py / the QEMU checks read the lines.
+static TUint32 TheFrames, TheWhiteFlashes, TheLastWhiteLineMs;
+static TUint TheFramePrevWhite = 255;
+
+static void FrameRecord()
+	{
+	const TInt w = XkActiveW, h = XkActiveH, wpl = ScreenWpl();
+	TUint n = 0, white = 0, black = 0, sum = 0;
+	for (TInt y = 4; y < h; y += 8)
+		for (TInt x = 8; x < w; x += 16)
+			{
+			const TUint32 p = TheScreen[y*wpl + x];
+			++n;
+			if ((p & 0xF0F0F0) == 0xF0F0F0)
+				++white;
+			else if ((p & 0xE0E0E0) == 0)
+				++black;
+			sum = (sum << 5 | sum >> 27) ^ p;
+			}
+	if (!n)
+		return;
+	++TheFrames;
+	const TUint wp = white * 100 / n;
+	const TUint32 ms = (TUint32)(((TUint64)NKern::TickCount() * NKern::TickPeriod()) / 1000);
+	if (TheFrameAfterWake)
+		{
+		TheFrameAfterWake = EFalse;
+		Kern::Printf("[EKERN][frame] first frame after screen-on #%u t=%u ms white=%u%% black=%u%% sum=%08x",
+					 TheFrames, ms, wp, black * 100 / n, sum);
+		}
+	if (wp >= 85 && TheFramePrevWhite < 40)
+		{
+		++TheWhiteFlashes;
+		if (ms - TheLastWhiteLineMs >= 100)							// (bounded: at most 10 lines a second)
+			{
+			TheLastWhiteLineMs = ms;
+			Kern::Printf("[EKERN][frame] WHITE frame after a non-white one #%u t=%u ms white=%u%% black=%u%% sum=%08x",
+						 TheFrames, ms, wp, black * 100 / n, sum);
+			}
+		}
+	TheFramePrevWhite = wp;
+	}
+
+static void FlushDfcFn(TAny*)
+	{
+	const TUint32 rowsBefore = TheFlushedRows;
+	volatile TUint32* fb = (volatile TUint32*)TheFbChunk->LinearAddress();
+	const TInt wpl = TheFb.iPitch / 4;							// framebuffer words per line
+	const TInt w = XkScreenW, s = XkScale;						// w = the shadow's line length
+	const TInt aw = XkActiveW, ah = XkActiveH;					// the part on the display
+	volatile TUint32* origin = fb + XkScreenOy*wpl + XkScreenOx;
+	TBool underCursor = EFalse;
+	if (TheShade != TheShadeWanted)
+		{
+		TheShade = TheShadeWanted;
+		MirrorStale();
+		}
+	for (TInt y=0; y<ah; ++y)
+		{
+		const TUint32* src = TheScreen + y*ScreenWpl();
+		TUint32* m = TheMirror + y*w;
+		TInt first = 0, last = aw - 1;
+		while (first <= last && src[first] == m[first])
+			++first;
+		if (first > last)
+			continue;
+		while (src[last] == m[last])
+			--last;
+		if (XkRot)
+			{
+			// shadow (x, y) -> display (dx, dy): rotation 1 = (y, W-1-x), rotation 3 = (H-1-y, x)
+			const TInt dx = XkRot == 1 ? y : XkScreenH - 1 - y;
+			for (TInt x=first; x<=last; ++x)
+				{
+				const TUint32 p = Shade(m[x] = src[x]);
+				const TInt dy = XkRot == 1 ? XkScreenW - 1 - x : x;
+				volatile TUint32* blk = origin + dy*s*wpl + dx*s;
+				for (TInt k=0; k<s; ++k)
+					for (TInt j=0; j<s; ++j)
+						blk[k*wpl + j] = p;
+				}
+			const TInt dy0 = XkRot == 1 ? XkScreenW - 1 - last : first, dy1 = XkRot == 1 ? XkScreenW - 1 - first : last;
+			MarkDirty(XkScreenOx + dx*s, XkScreenOy + dy0*s, XkScreenOx + (dx + 1)*s, XkScreenOy + (dy1 + 1)*s);
+			++TheFlushedRows;
+			underCursor = ETrue;
+			continue;
+			}
+		volatile TUint32* row = origin + y*s*wpl;
+		MarkDirty(XkScreenOx + first*s, XkScreenOy + y*s, XkScreenOx + (last + 1)*s, XkScreenOy + (y + 1)*s);
+		if (s == 1)
+			for (TInt x=first; x<=last; ++x)
+				row[x] = Shade(m[x] = src[x]);
+		else
+			for (TInt k=0; k<s; ++k)								// s framebuffer lines per screen line
+				{
+				volatile TUint32* line = row + k*wpl;
+				for (TInt x=first; x<=last; ++x)
+					{
+					const TUint32 p = Shade(src[x]);
+					for (TInt j=0; j<s; ++j)
+						line[x*s + j] = p;
+					}
+				}
+		if (s != 1)
+			for (TInt x=first; x<=last; ++x)
+				m[x] = src[x];
+		++TheFlushedRows;
+		const TInt fy = XkScreenOy + y*s;							// framebuffer rows fy .. fy+s-1
+		if (fy + s > TheDrawnY && fy < TheDrawnY + KCurH)
+			underCursor = ETrue;
+		}
+	const TInt nx = TheShade == 2 ? -1 : TheCursorX, ny = TheCursorY;	// dark: no cursor either
+	const TBool moved = nx != TheDrawnX || ny != TheDrawnY;
+	if (moved && TheDrawnX >= 0)
+		CursorRect(fb, wpl, TheDrawnX, TheDrawnY, EFalse);		// put back what WSERV drew there
+	if (nx >= 0 && (moved || underCursor))
+		CursorRect(fb, wpl, nx, ny, ETrue);
+	TheDrawnX = nx;  TheDrawnY = ny;
+	SendDirty();													// SVGA: tell the host what this pass wrote (the cursor included)
+	if (TheFlushedRows != rowsBefore)
+		FrameRecord();
+	++TheFlushes;
+	static TUint32 printedFrames;
+	if (TheFlushes % 250 == 0 && TheFrames != printedFrames)		// every 5 s, only while the screen changes
+		{
+		printedFrames = TheFrames;
+		Kern::Printf("[EKERN][mon] disp frames=%u white-flashes=%u", TheFrames, TheWhiteFlashes);
+		}
+	TheFlushTimer.OneShot(NKern::TimerTicks(KFlushMs));
+	}
+
+static TInt StartShadow()
+	{
+	const TInt size = (ScreenWpl() * XkScreenH * 4 + 0xFFF) & ~0xFFF;
+	TPhysAddr phys;
+	TInt r = Epoc::AllocPhysicalRam(size, phys);
+	if (r == KErrNone)
+		r = DPlatChunkHw::New(TheScreenChunk, phys, size, EMapAttrUserRw | EMapAttrCachedMax);
+	if (r != KErrNone)
+		return r;
+	TheScreenPhys = phys;
+	TheScreenBytes = size;
+	_LIT(KMemMutexName, "DisplayMem");
+	r = Kern::MutexCreate(TheMemMutex, KMemMutexName, KMutexOrdGeneral0);
+	if (r != KErrNone)
+		return r;
+	TheScreen = (TUint32*)TheScreenChunk->LinearAddress();
+	TheMirror = (TUint32*)Kern::Alloc(size);
+	if (!TheMirror)
+		return KErrNoMemory;
+	memclr(TheScreen, size);
+	memclr(TheMirror, size);
+	memclr((TAny*)TheFbChunk->LinearAddress(), TheFb.iPitch * TheFb.iHeight);	// the mirror's premise: fb == 0
+	_LIT(KFlushQName, "DisplayFlush");
+	r = Kern::DfcQCreate(TheFlushQ, 26, &KFlushQName);
+	if (r != KErrNone)
+		return r;
+	TheFlushDfc.SetDfcQ(TheFlushQ);
+	TheModeDfc.SetDfcQ(TheFlushQ);
+	TheRotDfc.SetDfcQ(TheFlushQ);
+	TheFlushTimer.OneShot(NKern::TimerTicks(KFlushMs));
+	return KErrNone;
+	}
+
+// EDisplayHalGetDisplayMemoryHandle: the NGA stack (openwfsupport surfacestream.cpp, the GCE screen driver's direct screen
+// access, the board's composition back end) wants an RChunk over the screen pixels. The shadow is a DPlatChunkHw, which has
+// no DChunk to hand out, so a shared kernel chunk is committed over the SAME physical pages with the same (cached)
+// attributes: what is written through it is what the flusher shows, and there is no second copy. One chunk for the life of
+// the boot, made by the first call (WSERV's start, one thread); each call opens a handle for the caller's process (to a1).
+static DChunk* TheMemChunk;
+static TInt DisplayMemoryHandle(TAny* a1)
+	{
+	if (!TheScreenChunk || !TheMemMutex)
+		return KErrNotSupported;					// no shadow (a fast 1:1 framebuffer): no RAM of ours to hand out
+	NKern::ThreadEnterCS();
+	TInt r = KErrNone;
+	Kern::MutexWait(*TheMemMutex);
+	if (!TheMemChunk)
+		{
+		TChunkCreateInfo info;
+		info.iType = TChunkCreateInfo::ESharedKernelMultiple;
+		info.iMaxSize = TheScreenBytes;
+		info.iMapAttr = (TUint)EMapAttrCachedMax;
+		info.iOwnsMemory = EFalse;					// the pages stay the shadow's
+		info.iDestroyedDfc = NULL;
+		DChunk* c = NULL;
+		TLinAddr lin;
+		TUint32 attr;
+		r = Kern::ChunkCreate(info, c, lin, attr);
+		if (r == KErrNone)
+			{
+			r = Kern::ChunkCommitPhysical(c, 0, TheScreenBytes, TheScreenPhys);
+			if (r != KErrNone)
+				Kern::ChunkClose(c);
+			else
+				{
+				TheMemChunk = c;
+				Kern::Printf("[display] memory handle: a chunk over the shadow screen, %d bytes", TheScreenBytes);
+				}
+			}
+		}
+	if (r == KErrNone)
+		{
+		const TInt h = Kern::MakeHandleAndOpen(NULL, TheMemChunk);
+		if (h < 0)
+			r = h;
+		else
+			kumemput32(a1, &h, sizeof(h));
+		}
+	Kern::MutexSignal(*TheMemMutex);
+	NKern::ThreadLeaveCS();
+	return r;
+	}
+
+// the screen memory the HAL reports: the shadow when there is one, else the framebuffer itself
+static TLinAddr ScreenAddress()
+	{
+	return TheScreenChunk ? TheScreenChunk->LinearAddress() : TheFbChunk->LinearAddress() + TheScreenOffset;
+	}
+static TInt ScreenPitch()
+	{
+	return TheScreenChunk ? ScreenWpl() * 4 : TheFb.iPitch;
+	}
+
+// ---- X4.35: mode setting, Bochs VBE "DISPI" -------------------------------------------------------------
+// GRUB can only pick from the VBE BIOS's mode list (QEMU: asked 720x1280, got 1280x800), and a scaled
+// phone screen wants a framebuffer of exactly SCREEN x SCALE. QEMU's std-vga and VirtualBox's VBoxVGA both
+// descend from the Bochs VBE adapter, whose DISPI registers (index 0x1CE / data 0x1CF) take ANY size --
+// the interface Linux's bochs-drm drives. Same linear framebuffer, same physical address; the host
+// window follows the mode. On anything else port 0x1CF reads back no DISPI id and nothing changes.
+static inline void Outw(TUint16 aPort, TUint16 aVal)
+	{ __asm__ __volatile__("out dx, ax" : : "d"(aPort), "a"(aVal)); }
+static inline TUint16 Inw(TUint16 aPort)
+	{ TUint16 v; __asm__ __volatile__("in ax, dx" : "=a"(v) : "d"(aPort)); return v; }
+enum { EDispiId = 0, EDispiXres = 1, EDispiYres = 2, EDispiBpp = 3, EDispiEnable = 4, EDispiVirtW = 6,
+	   EDispiVirtH = 7, EDispiXoff = 8, EDispiYoff = 9 };
+static const TUint16 KDispiEnabled = 0x01, KDispiLfb = 0x40;
+static TUint16 Dispi(TInt aIndex)				{ Outw(0x1CE, (TUint16)aIndex); return Inw(0x1CF); }
+static void Dispi(TInt aIndex, TInt aVal)		{ Outw(0x1CE, (TUint16)aIndex); Outw(0x1CF, (TUint16)aVal); }
+
+static void SetMode(TInt aW, TInt aH)
+	{
+	if (TheSvga)
+		{
+		// the SVGA registers own the mode (a DISPI write is ignored once SVGA is enabled): size + depth, the pitch the device reports,
+		// and the framebuffer must stay where the chunk is mapped (the first call is before the mapping: any address is taken)
+		TInt pitch;
+		TUint32 phys;
+		if (XkSvgaSetMode(aW, aH, pitch, phys, TheFbChunk ? TheFb.iPhys : 0))
+			{
+			TheFb.iPhys = phys;
+			TheFb.iWidth = aW;
+			TheFb.iHeight = aH;
+			TheFb.iPitch = pitch;
+			MarkDirty(0, 0, aW, aH);								// a new mode shows nothing until the host is told
+			return;
+			}
+		if (TheFbChunk)
+			return;													// a later mode the device refused: it kept the old one
+		TheSvga = EFalse;											// not even the first mode: stay on the VBE framebuffer + DISPI as before
+		}
+	const TUint16 id = Dispi(EDispiId);
+	if (id < 0xB0C0 || id > 0xB0CF || Dispi(EDispiXres) != TheFb.iWidth || Dispi(EDispiYres) != TheFb.iHeight)
+		{
+		Kern::Printf("[display] no Bochs DISPI mode setting (id %04x): keeping %dx%d", id, TheFb.iWidth, TheFb.iHeight);
+		return;
+		}
+	Dispi(EDispiEnable, 0);
+	Dispi(EDispiXres, aW);
+	Dispi(EDispiYres, aH);
+	Dispi(EDispiBpp, 32);
+	Dispi(EDispiVirtW, aW);
+	Dispi(EDispiVirtH, aH);
+	Dispi(EDispiXoff, 0);
+	Dispi(EDispiYoff, 0);
+	Dispi(EDispiEnable, KDispiEnabled | KDispiLfb);
+	const TInt w = Dispi(EDispiXres), h = Dispi(EDispiYres);
+	Kern::Printf("[display] DISPI %04x: mode %dx%d -> %dx%d", id, TheFb.iWidth, TheFb.iHeight, w, h);
+	if (w != aW || h != aH || Dispi(EDispiBpp) != 32)
+		{
+		Dispi(EDispiEnable, 0);						// refused (too big for the VRAM?): back to GRUB's
+		Dispi(EDispiXres, TheFb.iWidth);
+		Dispi(EDispiYres, TheFb.iHeight);
+		Dispi(EDispiBpp, 32);
+		Dispi(EDispiVirtW, TheFb.iWidth);
+		Dispi(EDispiVirtH, TheFb.iHeight);
+		Dispi(EDispiEnable, KDispiEnabled | KDispiLfb);
+		return;
+		}
+	TheFb.iWidth = w;
+	TheFb.iHeight = h;
+	TheFb.iPitch = w * 4;
+	}
+
+static void PlaceScreen()
+	{
+#if XK_DYNRES
+	XkScreenOx = XkScreenOy = 0;									// the active part fills the framebuffer
+	TheScreenOffset = 0;
+	return;
+#endif
+	XkScreenOx = (TheFb.iWidth - DispW() * XkScale) / 2;
+	XkScreenOy = (TheFb.iHeight - DispH() * XkScale) / 2;
+	TheScreenOffset = XkScreenOy * TheFb.iPitch + XkScreenOx * 4;
+	}
+
+// ---- X4.45: the host resizes the display (VirtualBox "auto-resize guest display") ----------------------
+// VMMDev delivers the host window's size (xk_absmouse.cpp: display-change request); the framebuffer
+// takes that mode through DISPI, the phone screen keeps its size and gets the largest integer scale
+// that fits, centred. It runs on the flusher's own DFC queue, so no flush is ever half-way through a
+// mode. Only with the shadow screen (the flusher owns the framebuffer; WSERV's screen address and
+// pitch never change), which every scaled screen has.
+static const TInt KFbMapMax = 0x1000000;		// 16 MB mapped: 2048x2048 at 32 bpp
+static TInt TheReqW, TheReqH;
+
+void XkDisplayRequestMode(TInt aW, TInt aH)
+	{
+	if (!TheScreenChunk || aW <= 0 || aH <= 0)
+		return;
+	TheReqW = aW;  TheReqH = aH;
+	TheModeDfc.Enque();
+	}
+
+static void ModeDfcFn(TAny*)
+	{
+#if XK_DYNRES
+	// X4.139: the display takes the asked size (up to the shadow screen's), 1:1; the shadow keeps its size
+	const TInt w = Min(Max(TheReqW, 320), XkScreenW), h = Min(Max(TheReqH, 200), XkScreenH);
+#else
+	const TInt w = Max(TheReqW, DispW()), h = Max(TheReqH, DispH());	// never smaller than the phone (as the display shows it)
+#endif
+	if (w * h * 4 > KFbMapMax || (w == (TInt)TheFb.iWidth && h == (TInt)TheFb.iHeight))
+		return;
+	SetMode(w, h);									// TheFb follows (or keeps the old mode if refused)
+	XkFbW = TheFb.iWidth;  XkFbH = TheFb.iHeight;
+#if XK_DYNRES
+	XkScale = 1;
+	XkActiveW = Min(XkFbW, XkScreenW);  XkActiveH = Min(XkFbH, XkScreenH);
+	++TheDisplayGen;
+#else
+	XkScale = Max(1, Min(XkFbW / DispW(), XkFbH / DispH()));
+#endif
+	PlaceScreen();
+	memclr((TAny*)TheFbChunk->LinearAddress(), TheFb.iPitch * TheFb.iHeight);
+	MirrorStale();
+	TheDrawnX = TheDrawnY = -1;						// the cursor's saved background is gone too
+	Kern::Printf("[display] host resize: %dx%d asked -> framebuffer %dx%d, screen x%d at (%d,%d)",
+					TheReqW, TheReqH, XkFbW, XkFbH, XkScale, XkScreenOx, XkScreenOy);
+	}
+
+// the display's orientation changes: the mode turns (the same scale), the screen is placed again and repainted. On the
+// flusher's queue, as a host resize. DYNRES images keep their own sizing (no rotation there)
+void XkDisplayRotate(TInt aOrientation)
+	{
+	const TInt r = (aOrientation == 1 || aOrientation == 3) ? aOrientation : 0;
+	if (!TheScreenChunk || XK_DYNRES)
+		return;
+	TheRotWanted = r;
+	TheRotDfc.Enque();
+	}
+
+static void RotDfcFn(TAny*)
+	{
+	if (TheRotWanted == XkRot)
+		return;
+	const TInt s = XkScale;
+	XkRot = TheRotWanted;
+	const TInt w = DispW() * s, h = DispH() * s;
+	if (w * h * 4 <= KFbMapMax)
+		SetMode(w, h);
+	XkFbW = TheFb.iWidth;  XkFbH = TheFb.iHeight;
+	XkScale = Max(1, Min(XkFbW / DispW(), XkFbH / DispH()));
+	PlaceScreen();
+	memclr((TAny*)TheFbChunk->LinearAddress(), TheFb.iPitch * TheFb.iHeight);
+	MirrorStale();
+	TheDrawnX = TheDrawnY = -1;
+	MarkDirty(0, 0, TheFb.iWidth, TheFb.iHeight);
+	Kern::Printf("[display] rotation %d: framebuffer %dx%d, screen %dx%d shown x%d at (%d,%d)",
+					XkRot, XkFbW, XkFbH, DispW(), DispH(), XkScale, XkScreenOx, XkScreenOy);
+	}
+
+// a framebuffer pixel -> the shadow pixel under it (the pointer: xk_keyboard.cpp), clamped to the screen
+void XkFbToScreen(TInt aFx, TInt aFy, TInt& aX, TInt& aY)
+	{
+	TInt x = aFx < XkScreenOx ? 0 : (aFx - XkScreenOx) / XkScale;
+	TInt y = aFy < XkScreenOy ? 0 : (aFy - XkScreenOy) / XkScale;
+	x = Min(x, DispW() - 1);  y = Min(y, DispH() - 1);
+	if (XkRot == 1)
+		{ const TInt t = x;  x = XkScreenW - 1 - y;  y = t; }
+	else if (XkRot == 3)
+		{ const TInt t = x;  x = y;  y = XkScreenH - 1 - t; }
+	aX = x;  aY = y;
+	}
+
+void XkFindFramebuffer();						// xk_fb.cpp
 void XkStartDisplay()
 	{
+	XkFindFramebuffer();
+	const TInt* w = TheSuperPage().iReserved;
+	TheFb.iPhys = w[KXkSuperFbPhys];
+	TheFb.iPitch = w[KXkSuperFbPitch];
+	TheFb.iWidth = w[KXkSuperFbWidth];
+	TheFb.iHeight = w[KXkSuperFbHeight];
+	TheFb.iBpp = w[KXkSuperFbFormat] & 0xFF;
+	TheFb.iRgb = (w[KXkSuperFbFormat] >> 8) & 1;
+	TheSvga = TheFb.iPhys && TheFb.iBpp == 32 && XkSvgaProbe();
+	if (TheFb.iPhys && TheFb.iBpp == 32 && XK_SCALE >= 1 && XK_SCREEN_W > 0 &&
+		((TInt)TheFb.iWidth != XK_SCREEN_W * XK_SCALE || (TInt)TheFb.iHeight != XK_SCREEN_H * XK_SCALE))
+		SetMode(XK_SCREEN_W * XK_SCALE, XK_SCREEN_H * XK_SCALE);
+	else if (TheSvga)
+		SetMode(TheFb.iWidth, TheFb.iHeight);						// the boot loader's size, but through the SVGA registers: they own the display from here on
+	XkFbW = XkScreenW = TheFb.iWidth;
+	XkFbH = XkScreenH = TheFb.iHeight;
+	if (XK_SCREEN_W > 0 && XK_SCREEN_W <= (TInt)TheFb.iWidth && XK_SCREEN_H > 0 && XK_SCREEN_H <= (TInt)TheFb.iHeight)
+		{
+		XkScreenW = XK_SCREEN_W;
+		XkScreenH = XK_SCREEN_H;
+		// X4.35: the scale -- as asked, or the largest integer that fits (GRUB may not have found the
+		// mode boot.S asked for; the screen then just comes out smaller)
+		const TInt fit = Min(TheFb.iWidth / XK_SCREEN_W, TheFb.iHeight / XK_SCREEN_H);
+		XkScale = (XK_SCALE > 0 && XK_SCALE < fit) ? XK_SCALE : fit;
+		}
+#if XK_DYNRES
+	if (XK_SCREEN_W > 0)
+		{
+		XkScreenW = XK_SCREEN_W;  XkScreenH = XK_SCREEN_H;			// the largest screen WSERV will ever see
+		XkScale = 1;
+		}
+#endif
+	XkActiveW = Min(XkFbW, XkScreenW);  XkActiveH = Min(XkFbH, XkScreenH);
+	PlaceScreen();
 	NKern::ThreadEnterCS();
-	TInt r = DPlatChunkHw::New(TheVgaChunk, KVgaWindowPhys, KVgaWindowSize, EMapAttrUserRw | EMapAttrFullyBlocking);
+	TInt r = DPlatChunkHw::New(TheVgaChunk, KVgaWindowPhys, KVgaWindowSize,
+							   EMapAttrUserRw | EMapAttrFullyBlocking);
 	if (r != KErrNone)
 		TheVgaChunk = NULL;
+	Kern::Printf("[display] VGA window %08x+%x -> lin %08x (%d)", KVgaWindowPhys, KVgaWindowSize,
+				 TheVgaChunk ? TheVgaChunk->LinearAddress() : 0, r);
+	if (TheFb.iPhys && TheFb.iRgb && TheFb.iBpp == 32)
+		{
+		// X4.45: map room for the largest mode a host resize may ask for (DISPI refuses modes
+		// bigger than the VRAM, so nothing is written past what the adapter really has)
+		TInt size = Max(TheFb.iPitch * TheFb.iHeight, KFbMapMax);
+		r = DPlatChunkHw::New(TheFbChunk, TheFb.iPhys, size, EMapAttrUserRw | EMapAttrBufferedNC);
+		if (r != KErrNone)
+			TheFbChunk = NULL;
+		Kern::Printf("[display] framebuffer %dx%dx%d pitch %d @ %08x -> lin %08x (%d)",
+					 TheFb.iWidth, TheFb.iHeight, TheFb.iBpp, TheFb.iPitch, TheFb.iPhys,
+					 TheFbChunk ? TheFbChunk->LinearAddress() : 0, r);
+		}
+	else
+		Kern::Printf("[display] no usable GRUB framebuffer (phys %08x bpp %d) -- VGA text",
+					 TheFb.iPhys, TheFb.iBpp);
+	if (TheFbChunk)
+		{
+		// measure (a few MB of RAM traffic, 1 MB on the framebuffer), then decide: shadow the framebuffer
+		// when writing it is more than 4x slower than writing RAM, or reading it more than 4x slower
+		TUint32 ram[3] = {0,0,0}, fb[3];
+		TAny* buf = Kern::Alloc(256*1024);
+		if (buf)
+			Bandwidth("RAM        ", (volatile TUint32*)buf, 256*1024, 16, ram);
+		Kern::Free(buf);
+		Bandwidth("framebuffer", (volatile TUint32*)TheFbChunk->LinearAddress(), 256*1024, 4, fb);
+		memclr((TAny*)TheFbChunk->LinearAddress(), 256*1024);
+		// make_ekern.sh FBSHADOW=0|1 overrides the measurement (A/B testing); default -1 = decide.
+		// A scaled screen always has the shadow: the flusher is what scales (X4.35). So does every screen that can turn
+		// (EDisplayHalPhoreRotate): the flusher is what turns the picture back, and WSERV's screen address must stay the same
+		// across a turn -- a board whose default mode is the other shape (the PC: landscape) turns at boot. Drawing directly
+		// into a fast framebuffer is left for FBSHADOW=0 (A/B timing only; no rotation then).
+		if (XkScale > 1 || XK_DYNRES || TheSvga || XK_FB_SHADOW != 0)
+			{
+			r = StartShadow();
+			Kern::Printf("[display] shadow screen at %08x (%s), flushed x%d every %d ms -> %d",
+							TheScreenChunk ? TheScreenChunk->LinearAddress() : 0,
+							XkScale > 1 ? "scaled" : TheSvga ? "SVGA: the flusher reports the dirty rectangles" : "the flusher turns it", XkScale, KFlushMs, r);
+			if (r != KErrNone)
+				{
+				TheScreenChunk = NULL;
+				XkScale = 1;								// no flusher: draw 1:1 into the framebuffer
+				PlaceScreen();
+				}
+			}
+		else
+			Kern::Printf("[display] framebuffer is fast: drawn directly");
+		}
 	NKern::ThreadLeaveCS();
-	TInt h = Kern::AddHalEntry(EHalGroupDisplay, DisplayHal, NULL);
-	Kern::Printf("[display] VGA text window %08x -> lin %08x (%d), AddHalEntry(EHalGroupDisplay) -> %d",
-				 KVgaWindowPhys, TheVgaChunk ? TheVgaChunk->LinearAddress() : 0, r, h);
+	TheMode = TheFbChunk ? 1 : 0;
+	r = Kern::AddHalEntry(EHalGroupDisplay, DisplayHal, NULL);
+	Kern::Printf("[display] mode %d, screen %dx%d x%d at (%d,%d) of %dx%d, AddHalEntry(EHalGroupDisplay) -> %d",
+					TheMode, XkScreenW, XkScreenH, XkScale, XkScreenOx, XkScreenOy, XkFbW, XkFbH, r);
 	}
