@@ -242,3 +242,12 @@ xk_ata.cpp back to the adaptation-x64 Caps reply: boot 1 `md keep`, boot 2 `dir`
 - CPUs: the RSDP found by scanning the EBDA and 0xE0000-0xFFFFF (Multiboot v1 has no ACPI tag), RSDT -> MADT local
   APICs; the super page's reserved words carry the list (board/xk_board.h).
 Next: the per-CPU tick/IPIs under load (only CPU 0 has the PIT), the APIC timer, ATA IRQ instead of polling.
+
+## Stage 11 -- the per-CPU local-APIC timer (2026-12-03)
+
+The 2010 IA-32 SMP kernel already runs each CPU's local-APIC timer itself (nkernsmp/x86/ncirq.cpp HwInit1/HwInit2AP:
+divide-by-128, TIMESLICE_VECTOR) as its timeslice timer, scaled by the variant interface block's iMaxTimerClock; the
+system tick stays the PIT on CPU 0 (the 2010 design; the amd64 board's per-CPU APIC tick replaces a kernel that has no
+such timer). The board now MEASURES the block's clocks instead of nominal values (xk_variant.cpp CalibrateClocks: one
+10 ms PIT channel-2 gate counts the APIC timer and the TSC): QEMU TCG -smp 4 reports APIC input 1004019200 Hz, TSC
+1995662 kHz; all CPUs online, eshell runs.
