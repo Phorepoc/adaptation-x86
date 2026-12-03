@@ -1,0 +1,43 @@
+# adaptation-x86 bring-up notes
+
+## State (2026-12-03, stage 1)
+
+- `recipes/kernel.sh` compiles the 2010 IA-32 SMP kernel with GCC 13 `-m32 -march=i686 -masm=intel`: nkernsmp
+  (+ nkernsmp/x86), kernel (+ kernel/x86), klib (+ klib/x86), common (+ common/x86), the flexible memory model
+  (+ flexible/x86, flexible/mmu/x86). 132 translation units, 0 failures; `ld -r` gives `kernel.o` (~1.1 MB) with
+  no unresolved symbols once libgcc is linked.
+- `ekern.elf` (Multiboot v1, loaded at 1 MiB, paging off) boots in `qemu-system-i386 -kernel`: COM1 prints
+  `PHOREPOC i686 BOOT` and `xk_entry: C++ up, multiboot magic=2BADB002 ...`. The kernel object is linked in but
+  not entered yet.
+
+Build + run (container `phorepoc-base-a64:latest`, the 2010 tree read-only from volume `cloc`):
+
+    docker run --rm -v cloc:/w:ro -v D:/Build/x86:/x phorepoc-base-a64:latest bash -c \
+      'KOUT=/x/out bash /x/adaptation-x86/recipes/kernel.sh && qemu-system-i386 -kernel /x/out/ekern.elf -nographic'
+
+## Fixes (each an overlay copy of the 2010 file, or a build setting)
+
+1. `include/cpudefs.h`: `__NAKED__` was empty for `__X86__ && __GCC32__` ("GCC does not support naked functions on
+   X86"); the 2010 GCC relied on no prologue being emitted. GCC 13 emits frames and clones/inlines the functions,
+   which duplicated asm labels (`sl_lockonly_loop` ... in ncutilf.cia). Now `__attribute__((naked))`.
+2. `nkernsmp/x86/ncutils.cia`: `"i"(addressof_CrashState)` -- a `const TLinAddr` initialised from an address is no
+   longer a constant expression -> "impossible constraint". Uses `"i"(&::CrashState)`.
+3. `kernel/x86/cexec.cia`: the same for `K_PanicCurrentThread` -> `"i"(&K::PanicCurrentThread)`.
+4. `common/x86/atomics.cia`: the asm jumps used the leading-underscore (PE/COFF) names (`jmp ___e32_atomic_...`);
+   ELF has no prefix. The underscore is dropped.
+5. Build: `__fastcall`/`__cdecl`/`__stdcall` mapped to GCC's i386 attributes in `port_prelude.h` (the asm relies on
+   fastcall's ecx/edx); `-fno-use-cxa-atexit` (no `__cxa_atexit`/`__dso_handle` in the kernel); libgcc for
+   `__udivmoddi4`; `__CTOR_LIST__` defined by `ekern.lds`; `nkernsmp/x86/nk_entry*` excluded (the standalone nkern
+   test entry; duplicates `k_entry`).
+
+## Next steps
+
+1. The 32-bit bootstrap: the 2010 one is MASM (`kernel/x86/boot*.asm`). Port its logic (or adapt the amd64
+   `xboot.cpp` of adaptation-x64 to 2-level/PAE paging) to build the super page, the page tables at the flexible
+   model's 32-bit layout and the ROM header, then jump to `_E32Startup` (kernel/x86/k_entry.cia).
+2. The board: bring the portable PC drivers over from adaptation-x64 `os/kernel/x86/board` (interrupts/APIC, timer,
+   UART, ATA, display, keyboard); ~130 amd64-only lines (boot.S, xk_aptramp.S, xk_vectors.S, xk_entry.cpp,
+   xk_threaddump.cpp, xk_smp.cpp) need 32-bit versions. The `X86` variant (Asic) the 2010 kernel calls.
+3. Verify runtime behaviour of the naked functions (fastcall arguments, `THISCALL_PROLOG*`) with a first nkern test.
+4. Userland: x32 toolchain with `-m32`, the 2010 `euser/epoc/x86` .cia in place of `x64user`; the pdk ELF->E32Image
+   converter needs the R_386_* relocations. ROM via the pdk rombuild, then a text shell.
