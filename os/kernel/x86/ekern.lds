@@ -85,7 +85,16 @@ SECTIONS
 		__bss_end = .;
 		} >DATV
 	__svdata_size = __bss_end - __data_run;
-	__rom_size = (__data_load + SIZEOF(.data)) - __rom_lin;
+	/* the ROM section (board/xk_uimage.S: pdk rombuild.py --section 0x80400000, or one zero word) */
+	.uimage 0x80400000 : AT(__rom_phys + 0x400000)
+		{
+		__uimage_base = .;
+		KEEP(*(.uimage))
+		. = ALIGN(0x1000);
+		__uimage_end = .;
+		} >ROMV
+	ASSERT(__data_load + SIZEOF(.data) <= 0x80400000, "the kernel image reaches the ROM section")
+	__rom_size = __uimage_end - __rom_lin;
 
 	/DISCARD/ : { *(.note*) *(.comment) *(.eh_frame*) }
 	}

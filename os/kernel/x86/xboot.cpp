@@ -34,7 +34,7 @@ TInt XkVariantEntry(TInt aReason);
 TInt XkExtensionEntry(TInt aReason);
 TInt XkExstartShim(TInt aReason);								// board/xk_variant.cpp -> kernel/exstart.cpp
 void XkMinisecEntry();											// board/xk_minisec.cpp, ring 3
-extern char __utext_base[], __utext_end[];
+extern char __utext_base[], __utext_end[], __uimage_base[];
 void kmain(TUint32 aMultibootInfo);
 }
 #define SYMVAL(s)	((TUint32)(TLinAddr)(s))
@@ -308,29 +308,54 @@ extern "C" void kmain(TUint32 aMultibootInfo)
 	rec.iExstartEntry.iNameLength = 7;
 	{ const char* n="exstart"; for (TInt i=0;i<7;++i) rec.iExstartEntry.iName[i<<1]=(TUint8)n[i]; }
 
-	// The secondary (efile.exe's slot): minisec, the ring-3 program in the ROM's .utext.
-	TRomImageHeader& u = rec.iSecondary;
-	u.iUid1 = 0x1000007Au;										// EXE
-	u.iEntryPoint = SYMVAL(XkMinisecEntry);
-	u.iCodeAddress = SYMVAL(__utext_base);
-	u.iCodeSize = u.iTextSize = SYMVAL(__utext_end)-SYMVAL(__utext_base);
-	u.iDataBssLinearBase = KUserLocalDataBase;
-	u.iHeapSizeMin = 0x1000;  u.iHeapSizeMax = 0x100000;  u.iStackSize = 0x2000;
-	u.iPriority = EPriorityHigh;
-	u.iS.iCaps[0] = 0xFFFFFFFFu;  u.iS.iCaps[1] = 0xFFFFFFFFu;
-	u.iHardwareVariant = 0x01000000u;
-	rec.iSecondaryEntry.iSize = u.iCodeSize;
-	rec.iSecondaryEntry.iAddressLin = REC_LIN(iSecondary);
-	rec.iSecondaryEntry.iNameLength = 9;
-	{ const char* n="efile.exe"; for (TInt i=0;i<9;++i) rec.iSecondaryEntry.iName[i<<1]=(TUint8)n[i]; }
-	rh.iSecondaryFile = REC_LIN(iSecondaryEntry);
-	Trace("secondary = minisec, entry", u.iEntryPoint);
+	// The secondary (efile.exe's slot). Two forms:
+	// 1. 'PRSC' = a prelinked ROM section (pdk tools/rombuild.py --section 0x80400000), embedded at __uimage_base by
+	//    board/xk_uimage.S: real TRomImageHeader records, imports resolved, and a Z: directory tree.
+	//    { magic, version, base, size, count, rootDirList, secondaryEntry, romDllDataSize, builtinDevices }
+	// 2. minisec, the ring-3 program in the ROM's .utext.
+	TLinAddr rootDirList = REC_LIN(iRootList);
+	const TUint32* uh = (const TUint32*)(romPhys + (SYMVAL(__uimage_base) - romLin));
+	if (uh[0] == 0x43535250u)									// 'PRSC'
+		{
+		if (uh[1] != 4)
+			Die("ROM section version is not 4");
+		if (uh[2] != SYMVAL(__uimage_base))
+			Die("ROM section was laid out for a different linear base");
+		if (uh[8])
+			Die("ROM section names built-in devices; this board has none");
+		rh.iSecondaryFile = uh[6];
+		rootDirList = uh[5];
+		rh.iTotalUserDataSize = uh[7];
+		Trace("ROM section images", uh[4]);
+		Trace("ROM root directory list", uh[5]);
+		Trace("secondary TRomEntry", uh[6]);
+		Trace("ROM DLL static data", uh[7]);
+		}
+	else
+		{
+		TRomImageHeader& u = rec.iSecondary;
+		u.iUid1 = 0x1000007Au;									// EXE
+		u.iEntryPoint = SYMVAL(XkMinisecEntry);
+		u.iCodeAddress = SYMVAL(__utext_base);
+		u.iCodeSize = u.iTextSize = SYMVAL(__utext_end)-SYMVAL(__utext_base);
+		u.iDataBssLinearBase = KUserLocalDataBase;
+		u.iHeapSizeMin = 0x1000;  u.iHeapSizeMax = 0x100000;  u.iStackSize = 0x2000;
+		u.iPriority = EPriorityHigh;
+		u.iS.iCaps[0] = 0xFFFFFFFFu;  u.iS.iCaps[1] = 0xFFFFFFFFu;
+		u.iHardwareVariant = 0x01000000u;
+		rec.iSecondaryEntry.iSize = u.iCodeSize;
+		rec.iSecondaryEntry.iAddressLin = REC_LIN(iSecondary);
+		rec.iSecondaryEntry.iNameLength = 9;
+		{ const char* n="efile.exe"; for (TInt i=0;i<9;++i) rec.iSecondaryEntry.iName[i<<1]=(TUint8)n[i]; }
+		rh.iSecondaryFile = REC_LIN(iSecondaryEntry);
+		Trace("secondary = minisec, entry", u.iEntryPoint);
+		}
 
 	rec.iRootList.iNumRootDirs = 1;
 	rec.iRootList.iRootDir[0].iHardwareVariant = 0x01000000u;
 	rec.iRootList.iRootDir[0].iAddressLin = REC_LIN(iRootDir);
 	rec.iRootDir.iSize = 0;
-	rh.iRomRootDirectoryList = REC_LIN(iRootList);
+	rh.iRomRootDirectoryList = rootDirList;
 
 	// ---- super page
 	SSuperPageBase& sp = *(SSuperPageBase*)superPhys;
@@ -345,7 +370,7 @@ extern "C" void kmain(TUint32 aMultibootInfo)
 	sp.iPrimaryEntry = REC_LIN(iPrimaryEntry);
 	sp.iInitialHeapSize = heap;
 	sp.iDebugPort = 0;
-	sp.iRootDirList = REC_LIN(iRootList);
+	sp.iRootDirList = rootDirList;
 	sp.iKernelLimit = rh.iKernelLimit;
 	sp.iRomHeaderPhys = romPhys;
 	{ TUint32 a=1,b,c,d; __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); sp.iCpuId = d; }
