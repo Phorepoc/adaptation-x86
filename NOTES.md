@@ -111,3 +111,26 @@ Build + run (container `phorepoc-base-a64:latest`, the 2010 tree read-only from 
 3. Verify runtime behaviour of the naked functions (fastcall arguments, `THISCALL_PROLOG*`) with a first nkern test.
 4. Userland: x32 toolchain with `-m32`, the 2010 `euser/epoc/x86` .cia in place of `x64user`; the pdk ELF->E32Image
    converter needs the R_386_* relocations. ROM via the pdk rombuild, then a text shell.
+
+## Stage 4 (2026-12-03): the i686 userland toolchain (in progress)
+
+Local branches `fix/i686-userland` in D:/Build/x86/core and D:/Build/x86/pdk (not pushed):
+- core `b023a7d`: `os/toolchain/x32/euser_census_x32.sh` ARCH=i686 -- the 2010 IA-32 .cia back end (uc_exec, uc_trp,
+  uc_utl, uc_i64, uc_realx, cmem, atomics) in place of the amd64 siblings, -m32 -march=i686 -D__X86__, with
+  `os/toolchain/i686/` first (cpudefs.h naked functions, atomics.cia ELF names). All 89 euser TUs compile.
+- pdk `3204b1c`: `elf.py` reads EM_386 (R_386_32 absolute; R_386_PC32/PLT32 PC-relative; REL records);
+  `build_mmp_x32.py --arch i686` (same registry path: -m32 flags, -D__X86__, i686 include dir, no x64user shadow,
+  ld -m elf_i386, 32-bit libsupc++, 2010 uc_exe.cia/uc_dll.cia entries, i686 work/image dirs). Untested on a component.
+- pdk (next commit): `build_euser_x32.py --arch i686` (run with its own PHOREPOC_BUILD): census, uc_dll.cia entry with
+  UID3 patched at entry+12 (the 2010 elf2e32 did this), elf_i386, va_list mangles `Pc`; `__stack_chk_fail_local`.
+  Stops at the link: 10 R_386_GOTPC (+GOTOFF) from the Ubuntu 32-bit libsupc++.a (built PIC). Fix: build the four
+  typeinfo members (class_type_info, si_/vmi_class_type_info, tinfo) from libsupc++ source non-PIC (the cxxrt project
+  has the recipe for other arches), or have elf.py resolve GOTPC/GOTOFF when the GOT is in the code segment.
+
+Run: `docker run --rm -v cloc:/w:ro -v D:/Build/x86/core:/c -v D:/Build/x86/pdk:/p -v D:/Build/x86/build-i686:/b
+phorepoc-base-a64:latest bash -c 'PHOREPOC_CORE=/c PHOREPOC_SYMBIAN=/w/core/symbian PHOREPOC_BUILD=/b python3
+/p/tools/emitter/build_euser_x32.py --arch i686 /b/euser.dll'`
+
+Then: euser.dll -> efsrv/efile/estart/eshell via build_mmp_x32.py --arch i686, the pdk rombuild for an i686 ROM
+section (PRSC v4, as the x32 bootstrap reads it: port that branch of the x32 xboot.cpp), eshell on COM1.
+
