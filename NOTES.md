@@ -1,5 +1,29 @@
 # adaptation-x86 bring-up notes
 
+## Stage 5 (2026-12-03): i686 euser.dll is built
+
+Branches `fix/i686-userland` (local, D:/Build/x86): core `b023a7d`, `dd6aea7`; pdk `3204b1c`, `adb38d2`, `9d7a237` + the
+veneer fix.
+- `tools/toolchain/build_ehrt_lp64.sh i686`: a non-PIC libsupc++/libgcc_eh from GCC 13.3's own source (the Ubuntu
+  32-bit libsupc++ is PIC: R_386_GOTPC/GOTOFF). build_euser_x32/build_mmp_x32 use `$BUILD/ehrt-i686/libsupc++.a`.
+- core `os/toolchain/x32/census_arch.sh`: ONE switch sourced by the euser/efsrv/hal/efile/estart census scripts.
+- build_euser_x32 owns the i686 switch for its dependents (run_script passes ARCH=i686; i686_entry() = the 2010
+  uc_dll.cia/uc_exe.cia + their .cpp halves; i686_set_uid3() writes a DLL's UID3 at entry+12, as the 2010 elf2e32);
+  x32_client_dll (efsrv, hal), build_efile_x32, build_estart_x32 take it; devlink i686 veneers `jmp *slot`.
+
+Results (`--arch i686`, PHOREPOC_BUILD=D:/Build/x86/build-i686, PHOREPOC_ADAPTATIONS=adaptation-pc for the board HAL
+files for now):
+- euser.dll: X32 EUSER DLL OK -- 2549 ordinals, 2538 real, 3895 code relocs, entry header OK. Link stubs left:
+  __CTOR_LIST__/__DTOR_LIST__ (from uc_dll.cpp's static-ctor walk: needs the link script's lists, as ekern.lds has),
+  __divmoddi4/__udivmoddi4 (link the 32-bit libgcc.a).
+- estart.exe: links and packs (22956 B, entry header OK); FAIL only because efsrv's export sidecar is missing.
+- efsrv / efile census: `f32plugin.h` not found -- an exported header: run `tools/epoc32_export.py` for kernelhwsrv
+  into the build tree first (as make_phorepoc_rom.sh does), then casefix.
+- hal census: not clean, not yet looked at (/b/hal-census).
+
+Next: epoc32_export + the four core images, then eshell (build_eshell_exe.py / build_mmp_x32 --arch i686), then
+rombuild.py --section for i686 (PRSC v4) and the PRSC branch of the x32 xboot.cpp ported into xboot.cpp, boot to eshell.
+
 ## State (2026-12-03, stage 3): tick running, a ring-3 process prints on COM1
 
 `qemu-system-i386 -m 256 -kernel ekern.elf` (90 s run, KBOOT trace on):
