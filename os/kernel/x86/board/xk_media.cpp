@@ -8,13 +8,16 @@
 //   1. locmedia InitExtension  -- Kern::AddHalEntry(EHalGroupMedia): UserHal::DriveInfo() (ESTART_7 without it)
 //   2. the 'LocDrv' LDD factory (F32's User::LoadLogicalDevice("ELOCD") finds no file and tolerates that)
 //   3. the 'Media.IRam' PDD factory
-//   4. medint InitExtension    -- the internal RAM drive on local drive 0 = C:
+//   4. C: = the ATA disk (xk_ata.cpp) when there is one, else medint InitExtension: the RAM drive on local drive 0
 #include <kernel/kern_priv.h>
 
 TInt InitExtension_locmedia();
 DLogicalDevice* CreateLogicalDevice_locmedia();
 TInt InitExtension_medint();
 DPhysicalDevice* CreatePhysicalDevice_medint();
+TUint32 XkProbeAtaDisk();					// xk_ata.cpp
+void XkStartAtaDisk(TInt aFirstDrive);
+void XkStartAtaCard();
 
 void XkStartMedia()
 	{
@@ -23,6 +26,15 @@ void XkStartMedia()
 	DLogicalDevice* ld = CreateLogicalDevice_locmedia();
 	r = ld ? Kern::InstallLogicalDevice(ld) : KErrNoMemory;
 	Kern::Printf("[media] InstallLogicalDevice(LocDrv) -> %d", r);
+	// a hard disk, when there is one, is C: -- persistent, like a phone's internal drive -- and the RAM drive is not
+	// brought up (its local drive 0 is compiled into the unmodified iram.cpp)
+	if (XkProbeAtaDisk())
+		{
+		Kern::Printf("[media] hard disk present: it is C: (no RAM drive)");
+		XkStartAtaDisk(0);
+		XkStartAtaCard();
+		return;
+		}
 	DPhysicalDevice* pd = CreatePhysicalDevice_medint();
 	r = pd ? Kern::InstallPhysicalDevice(pd) : KErrNoMemory;
 	Kern::Printf("[media] InstallPhysicalDevice(Media.IRam) -> %d", r);

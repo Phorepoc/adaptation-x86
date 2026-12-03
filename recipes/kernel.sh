@@ -83,6 +83,7 @@ cc "$OBJ/b" "" "$B/xboot.cpp"
 cc "$OBJ/b" "" "$B/board/xk_variant.cpp"
 cc "$OBJ/b" "" "$B/board/xk_display.cpp"
 cc "$OBJ/b" "" "$B/board/xk_media.cpp"
+cc "$OBJ/b" "-I $EKA/drivers/locmedia -I $EKA/include/drivers -I $B/board" "$B/board/xk_ata.cpp"
 # the PC set-1 -> EPOC standard-key table, verbatim from the Syborg baseport (its header drags in Syborg classes)
 SY="${SY:-/w/core/symbian/symbian-2010/oss.FCL.sf.adapt.Qemu/baseport/syborg}"
 awk '/KConvertCode\[\] *=/{on=1;next} on&&/^ *};/{print "}";exit} on{print}' "$SY/keyboard/syborg_keyboard.h" > "$OBJ/b/xk_kbdtable.inc"

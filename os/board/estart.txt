@@ -1,0 +1,6 @@
+# The Phorepoc i686 drive map for ESTART (Z:\sys\data\estart.txt; format: baseport/syborg/estart.txt).
+# Local drive 0 = the ATA disk's first partition (os/kernel/x86/board/xk_media.cpp), persistent; without a disk it is
+# the RAM drive. Either is formatted when it is not a FAT volume yet (FS_FORMAT_CORRUPT: a blank disk).
+C:  0  ELOCAL  FAT   0       FS_FORMAT_CORRUPT,FS_SCANDRIVE
+# the memory card: the ATA primary slave (local drive 4), removable, never auto-formatted. Absent without a second disk.
+F:  4  ELOCAL  FAT   0       0
