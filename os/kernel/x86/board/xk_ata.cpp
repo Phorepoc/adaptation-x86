@@ -282,14 +282,13 @@ TInt DMediaDriverAta::Caps(TLocDrvRequest& m)
 	else
 		{
 		caps.iDriveAtt = KDriveAttLocal | KDriveAttInternal;
-		caps.iMediaAtt = KMediaAttFormattable;		// i686: a blank disk is formatted by ESTART (estart.txt FS_FORMAT_CORRUPT)
+		caps.iMediaAtt = 0;
 		}
 	caps.iFileSystemId = KDriveFileSysFAT;
 	caps.iPartitionType = d.iPartitionType;
 	caps.iSize = d.iPartitionLen;
 	caps.iHiddenSectors = (TUint)(d.iPartitionBaseAddr >> KSectorShift);
 	caps.iBlockSize = KSectorSize;
-	caps.iExtraInfo = EFalse;						// no media-specific format parameters (the FAT formatter reads iFormatInfo otherwise)
 	SetTotalSizeInBytes(caps);
 	return KErrNone;
 	}
