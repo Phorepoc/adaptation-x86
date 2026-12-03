@@ -158,3 +158,17 @@ phorepoc-base-a64:latest bash -c 'PHOREPOC_CORE=/c PHOREPOC_SYMBIAN=/w/core/symb
 Then: euser.dll -> efsrv/efile/estart/eshell via build_mmp_x32.py --arch i686, the pdk rombuild for an i686 ROM
 section (PRSC v4, as the x32 bootstrap reads it: port that branch of the x32 xboot.cpp), eshell on COM1.
 
+
+## Stage 6 -- the i686 user base images (2026-12-03)
+
+With the pdk/core `fix/i686-userland` branches (local), `--arch i686` builds all five base images cleanly
+(census 0 FAIL, self-check 0 unclassified relocs, header check OK):
+euser.dll (2549 ordinals, 0 link stubs), efsrv.dll, hal.dll (this repo's os/board/hal files), efile.exe, estart.exe.
+Prerequisites in the build dir: `epoc32_export.py` (the census scripts fall back to the exported epoc32/include
+for kernel/hal_int.h, f32plugin.h ...). Open: the eh linker scripts' `__CTOR_LIST__` is not 0-terminated
+(eh_frame follows init_array) -- an i686 module with static constructors and EH needs a terminator.
+
+Next: the text-shell closure (econs, ektran, domaincli, ewsrv, edisp, ekdata, eshell, elocal) via
+`build_mmp_x32.py --arch i686`; `rombuild.py --section 0x80400000`; the PRSC branch of the x32 xboot
+(an embedded .uimage section, iSecondaryFile = efile.exe, root dir list); then eshell (its console is
+ewsrv/edisp, so COM1 needs a serial console or a framebuffer check).
