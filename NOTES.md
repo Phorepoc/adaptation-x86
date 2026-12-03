@@ -226,3 +226,19 @@ vector 0x467 + CMOS 0xF, SApInitInfo at KApBootPage 0xC000, INIT/SIPI, _ApMain e
 from the bootstrap the 2010 drop does not ship: the 16-bit code in SApInitInfo::iCode (load iTempGdtr, CR4/CR3/CR0, far
 jump to 32-bit, edi = iLinAddr, jump iRgs.iEip), a linear mapping of 0xC000-0xFFFF and 0x467 kept past
 UnmapIdentityWindow (xmmu.cpp ApTrampolinePage = KApTrampolinePageLin), and GetCpuBootData reporting the MADT CPUs.
+
+## Stage 10 -- secondary CPUs (2026-12-03)
+
+`-smp 4`: all four CPUs come up through the 2010 NKern::BootAP (docs/smp4-boot-i686.txt: "Init: cpu=1..3",
+"A::Init2AP()" on each), and eshell runs on top with C: persistent (docs/eshell-persistent-c-i686.png, re-run with
+xk_ata.cpp back to the adaptation-x64 Caps reply: boot 1 `md keep`, boot 2 `dir` lists it).
+- xboot.cpp `XkApStart`: the real-mode code BootAP expects in SApInitInfo::iCode (the 2010 bootstrap is not in the
+  drop) -- from 0C00:0000 lgdt the temporary GDT, CR4/CR3/CR0 (PE+PG together), far jump to its 32-bit half at the
+  identity address, segments, edi = KApBootPage, iBootFlag = KBootFlagMagic, jump iRgs.iEip (_ApMain). Copied to
+  0xC000 once; the warm-reset page (phys 0) mapped at KApTrampolinePageLin.
+- The AP start pages need a linear mapping at 0xC000 when BootAP writes them: a page table in the LAST start page
+  (0xF000, low memory outside the RAM bank -- a bank page that nothing maps is handed out again by the RAM allocator,
+  which is what the first attempt hit) goes into PDE 0 when A::InitAPs asks for the CPUs (GetCpuBootData).
+- CPUs: the RSDP found by scanning the EBDA and 0xE0000-0xFFFFF (Multiboot v1 has no ACPI tag), RSDT -> MADT local
+  APICs; the super page's reserved words carry the list (board/xk_board.h).
+Next: the per-CPU tick/IPIs under load (only CPU 0 has the PIT), the APIC timer, ATA IRQ instead of polling.
