@@ -90,7 +90,8 @@ cc "$OBJ/b" "-I $EKA/drivers/locmedia -I $EKA/include/drivers -I $B/board" "$B/b
 SY="${SY:-/w/core/symbian/symbian-2010/oss.FCL.sf.adapt.Qemu/baseport/syborg}"
 awk '/KConvertCode\[\] *=/{on=1;next} on&&/^ *};/{print "}";exit} on{print}' "$SY/keyboard/syborg_keyboard.h" > "$OBJ/b/xk_kbdtable.inc"
 [ "$(grep -c EStdKey "$OBJ/b/xk_kbdtable.inc")" -gt 50 ] || { echo "kernel.sh: keyboard table extraction failed"; exit 1; }
-cc "$OBJ/b" "-I $OBJ/b" "$B/board/xk_keyboard.cpp"
+cc "$OBJ/b" "-I $OBJ/b ${XKDISP:-}" "$B/board/xk_keyboard.cpp"
+cc "$OBJ/b" "" "$B/board/xk_absmouse.cpp"
 MED="-I $EKA/drivers/locmedia -I $EKA/drivers/locmedia/traces -I $EKA/include/drivers"
 cc "$OBJ/b" "$MED -DDbgMemDump=DbgMemDump_locmedia -DInitExtension=InitExtension_locmedia -DKernelModuleEntry=KernelModuleEntry_locmedia -DCreateLogicalDevice=CreateLogicalDevice_locmedia" "$EKA/drivers/locmedia/locmedia.cpp"
 cc "$OBJ/b" "$MED" "$EKA/drivers/locmedia/dmasupport.cpp"
