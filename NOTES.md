@@ -205,3 +205,24 @@ a monitor `screendump`. Next: keyboard input (PS/2 -> ewsrv), the ATA disk, SMP 
   (__PRINT is compiled out: add a probe), or provision the image with a FAT16 volume host-side (no mkfs.fat in the
   base image) to prove persistence first.
 - Not started: secondary CPUs.
+
+## Stage 9 -- persistent C: (2026-12-03)
+
+Same setup as adaptation-x32/x64: the disk is provisioned on the host, not formatted on the device.
+`os/tools/phorepoc-x86/make_disk.sh` (copied from adaptation-x32: MBR + one FAT32 partition from sector 2048, mtools,
+README.TXT + Data\), and estart.txt now mounts C: (and the card F:) with the real EFAT32 (efat32.fsy, the
+registry's `efat32` with its sl_vfat.cpp shim, built `--arch i686`, added to the ROM section).
+Proof (docs/eshell-persistent-c-i686.png): boot 1 `md keep`; boot 2 (a new QEMU run on the same image) `dir` lists
+Data, keep (19:26) and README.TXT.
+- eshell's command is `md`, not `mkdir` ("Not found" = unknown command).
+- xk_ata.cpp differs from the x64 file in two Caps fields (KMediaAttFormattable on the internal disk, iExtraInfo
+  cleared) left from the on-device format attempt; the elocal (FAT16) formatter's KErrArgument is not pursued: C: is FAT32.
+
+ROM: rombuild adds `--xip Sys\Bin\efat32.fsy=...` and `--data Sys\Data\estart.txt=os/board/estart.txt`.
+QEMU: `-drive file=disk.img,format=raw,if=ide,index=0`.
+
+Next: secondary CPUs. The 2010 code is complete on the kernel side (nkernsmp/x86/nccpu.cpp NKern::BootAP: warm-reset
+vector 0x467 + CMOS 0xF, SApInitInfo at KApBootPage 0xC000, INIT/SIPI, _ApMain expects edi = &SApInitInfo). Missing,
+from the bootstrap the 2010 drop does not ship: the 16-bit code in SApInitInfo::iCode (load iTempGdtr, CR4/CR3/CR0, far
+jump to 32-bit, edi = iLinAddr, jump iRgs.iEip), a linear mapping of 0xC000-0xFFFF and 0x467 kept past
+UnmapIdentityWindow (xmmu.cpp ApTrampolinePage = KApTrampolinePageLin), and GetCpuBootData reporting the MADT CPUs.
