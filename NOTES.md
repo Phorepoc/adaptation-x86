@@ -263,3 +263,18 @@ pdk fixes (fix/i686-userland): i686 DLLs link up_dll_tls/up_dll_file (Dll::Tls w
 casefix skips a link name the build file system cannot hold (a backslash name on an NTFS bind mount aborted the
 whole export). Remaining link stubs are mostly providers among the 10 failures. Not yet: the BOOT=ssm ROM, the
 framebuffer display HAL and the PS/2 mouse on this board.
+
+## Stage 13 -- UI closure in a Docker volume
+
+The build tree moved from the NTFS bind mount into the Docker volume `build-i686v` (as CI does), so casefix's
+case links work again. Full `build_mmp_x32.py --arch i686 --all`: 1847 components = 1838 written + 7 data-only
+(`targettype none`, nothing to link: ssmcmdlists, foldersuite, errorresgt, tlsproviderconfig, eshellreg,
+securityconfig, tzlocalizationrscfactory) + 2 failures, both since fixed and rebuilt (libstdcpp, memman).
+The logging-macro failures of the bind-mount build (DP1, LOG_ENTERFN, RFileLogger, RMBuf, ...) were wrong-case
+header lookups -- gone in the volume, no extra -D needed. Fixes (core / pdk `fix/i686-userland`):
+- core `os/toolchain/i686/xu_setjmp.cpp`: cdecl setjmp/longjmp for ESTLIB (estlib, libc);
+- STLport `stlcomp.h`: the GCC configuration for `__i386__` too (libstdcpp);
+- pdk: the self-built non-PIC `libgcc_eh.a`/`libsupc++.a` for i686 (pheeh: `__stack_chk_fail_local`);
+- pdk: `-D__NO_ALLOC_DECLARATIONS__` on uc_dll.cpp for own_new components (libstdcpp duplicate new/delete);
+- core registry: memman `-Ui386` (fast_malloc's AT&T asm vs -masm=intel).
+Next: the framebuffer display HAL + PS/2 mouse from adaptation-x64, the BOOT=ssm ROM.
