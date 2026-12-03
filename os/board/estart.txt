@@ -1,6 +1,7 @@
 # The Phorepoc i686 drive map for ESTART (Z:\sys\data\estart.txt; format: baseport/syborg/estart.txt).
 # Local drive 0 = the ATA disk's first partition (os/kernel/x86/board/xk_media.cpp), persistent; without a disk it is
-# the RAM drive. Either is formatted when it is not a FAT volume yet (FS_FORMAT_CORRUPT: a blank disk).
-C:  0  ELOCAL  FAT   0       FS_FORMAT_CORRUPT,FS_SCANDRIVE
+# the RAM drive, formatted at boot. The disk is provisioned on the host (os/tools/phorepoc-x86/make_disk.sh: MBR + FAT32), as
+# on adaptation-x32/x64: C: is FAT32 through the real efat32.fsy.
+C:  0  EFAT32  FAT   0       FS_FORMAT_CORRUPT,FS_NOT_RUGGED
 # the memory card: the ATA primary slave (local drive 4), removable, never auto-formatted. Absent without a second disk.
-F:  4  ELOCAL  FAT   0       0
+F:  4  EFAT32  FAT   0       FS_NOT_RUGGED
