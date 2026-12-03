@@ -172,3 +172,21 @@ Next: the text-shell closure (econs, ektran, domaincli, ewsrv, edisp, ekdata, es
 `build_mmp_x32.py --arch i686`; `rombuild.py --section 0x80400000`; the PRSC branch of the x32 xboot
 (an embedded .uimage section, iSecondaryFile = efile.exe, root dir list); then eshell (its console is
 ewsrv/edisp, so COM1 needs a serial console or a framebuffer check).
+
+## Stage 7 -- eshell in qemu-system-i386 (2026-12-03)
+
+The text-shell ROM boots to the 2010 ESHELL prompt (`docs/eshell-i686.png`, a QEMU screendump):
+"ESHELL 0.01(4011) CFG=UREL / Cold Reset / C:\>" in VGA text mode.
+
+Chain: xboot finds the 'PRSC' ROM section at 0x80400000 (board/xk_uimage.S, `ROMSECT=<romsect.bin>`), efile.exe
+is the secondary, it starts estart, estart mounts the RAM drive (C:) and starts ewsrv, which starts eshell.
+- ROM section: pdk `rombuild.py --section 0x80400000 --exe-data-base 0x00400000` (the IA-32 flexible model's
+  KUserLocalDataBase; the x32 default 0x70000000 faults KERN 77, EProcessDataAddressInvalid).
+- The display HAL (board/xk_display.cpp): VGA text only, the 0xA0000 window mapped user-RW, for edisp's vgatext.cpp.
+- Local media (board/xk_media.cpp): the unmodified locmedia + medint/iram.cpp linked in (UserHal::DriveInfo; ESTART_7 -5
+  without it).
+- User code needs the real IA-32 conventions: uc_exe.cia jumps to RunThread with ecx/edx (__fastcall); core
+  toolchain/i686 cpudefs.h maps __fastcall/__cdecl/__stdcall to the GCC attributes.
+
+Run: kernel.sh with `ROMSECT=/b/rom/romsect.bin`, then `qemu-system-i386 -m 256 -kernel ekern.elf -vga std` and
+a monitor `screendump`. Next: keyboard input (PS/2 -> ewsrv), the ATA disk, SMP secondaries.
