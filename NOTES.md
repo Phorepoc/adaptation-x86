@@ -190,3 +190,18 @@ is the secondary, it starts estart, estart mounts the RAM drive (C:) and starts 
 
 Run: kernel.sh with `ROMSECT=/b/rom/romsect.bin`, then `qemu-system-i386 -m 256 -kernel ekern.elf -vga std` and
 a monitor `screendump`. Next: keyboard input (PS/2 -> ewsrv), the ATA disk, SMP secondaries.
+
+## Stage 8 -- keyboard, ATA disk (2026-12-03)
+
+- PS/2 keyboard (board/xk_keyboard.cpp): i8042 on ISA irq 1 = IOAPIC pin 1 through the NIrq layer, a DFC feeding
+  Kern::AddEvent, the Syborg set-1 table cut out of syborg_keyboard.h by the recipe. Proven with QEMU `sendkey`:
+  `dir` lists C: (docs/eshell-dir-i686.png). QEMU's keymap is UK through ekdata: `\` is `sendkey less`, not `backslash`.
+- ATA disk (board/xk_ata.cpp, ported from adaptation-x64): with a primary master present it is C: on local drives 0-3
+  and the RAM drive is not started; the slave is the card on local drive 4. estart.txt (os/board, ROM
+  Z:\sys\data\estart.txt) maps C: = ELOCAL FAT, FS_FORMAT_CORRUPT.
+  Detected and partitioned ("1 partition, type 06"), but a BLANK disk does not mount and `format c:` fails with
+  KErrArgument ("Invalid combination of formatting parameters") in the 2010 elocal formatter -- open. Changes from
+  the x64 file: the internal disk is KMediaAttFormattable and iExtraInfo is cleared. Next: trace CFatFormatCB
+  (__PRINT is compiled out: add a probe), or provision the image with a FAT16 volume host-side (no mkfs.fat in the
+  base image) to prove persistence first.
+- Not started: secondary CPUs.
