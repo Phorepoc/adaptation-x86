@@ -1,6 +1,25 @@
 # adaptation-x86 bring-up notes
 
-## State (2026-12-03, stage 1)
+## State (2026-12-03, stage 2): the 2010 kernel boots to its null thread
+
+`ekern.elf` (Multiboot v1) in `qemu-system-i386 -m 256 -kernel ekern.elf`: the bootstrap (`os/kernel/x86/xboot.cpp`,
+2-level IA-32 paging, the flexible model's 32-bit layout) builds the address space, super page, CPU page GDT and ROM
+header, turns paging on and calls `_E32Startup`. The 2010 kernel's own boot trace (KBOOT, `__EARLY_DEBUG__` = its COM1
+`DebugOutputChar` from kernel/x86/cutils.cia) then runs through:
+
+    K:KernelMain / CreateVariant / Variant installed / VIB ... iMaxTimerClock=128000
+    K:K::InitialiseMicrokernel() / MM::Init1 / Mmu::Init1 / A::Init1 / X86::Init1Interrupts (IDT, TSS, IOAPIC)
+    0:Mmu::Init2 ... PageTableAllocator / PageDirectoryAllocator / Mmu::Init2Final / A::Init2
+    0:K::Init3 / MM::Init3 / DPager::Init3 / DRomMemoryManager::Init3 / InitNvRam / NTimerQ::Init3
+    0:A::Init3 / Starting kernel extensions (xext) / DPager::InitCache / InitLB / StartPeriodicBalancing
+    0:Null thread running... / Null calling Idle()
+
+It stops there, as expected for this stage: there is no system tick (the variant's Init3 starts no timer), no
+secondary process (no exstart extension, no ROM section / efile.exe), one CPU.
+
+Variant: `board/xk_variant.cpp` -- the minimal Asic (cold reset, nominal 1 GHz VIB, MsTickPeriod 1000, no HAL).
+
+## Stage 1 (2026-12-03)
 
 - `recipes/kernel.sh` compiles the 2010 IA-32 SMP kernel with GCC 13 `-m32 -march=i686 -masm=intel`: nkernsmp
   (+ nkernsmp/x86), kernel (+ kernel/x86), klib (+ klib/x86), common (+ common/x86), the flexible memory model
@@ -30,7 +49,29 @@ Build + run (container `phorepoc-base-a64:latest`, the 2010 tree read-only from 
    `__udivmoddi4`; `__CTOR_LIST__` defined by `ekern.lds`; `nkernsmp/x86/nk_entry*` excluded (the standalone nkern
    test entry; duplicates `k_entry`).
 
+## Stage 2 fixes / decisions
+
+6. `-D_DEBUG -D__EARLY_DEBUG__` (KBOOT traces + the 2010 early COM1 output); `TRACE=` sets the ROM trace mask
+   (default 0x80000002: KBOOT = bit 1). `mpager.cpp` gets `-fno-access-control` (a _DEBUG-only private access old
+   GCC did not check).
+7. `board/xk_glue.S`: the _DEBUG spin-lock order checks are called from asm as `_spin_lock_entry_check` etc.
+   (leading underscore, as fix 4); tail-jump glue to the ELF names.
+8. GDT: the kernel expects the bootstrap's GDT at the start of the CPU page (bootcpu.asm SetupGDT: ring-0
+   code/data, ring-3 code/data limited to KUserMemoryLimit) -- `ltr 0x28` faulted (#GP) on the boot.S GDT. xboot.cpp
+   now writes it and reloads the segments after paging is on.
+9. `ekern.lds`: `__CTOR_LIST__` is win32crt.h's format ([0] = -1, constructors, 0); `__DTOR_LIST__` likewise.
+10. `boot.S` remaps + masks the 8259s and loads a flat GDT before kmain.
+
+## Known issues seen in the trace
+
+- `CPU n: iUncached=00000000 -> f000ff53 ...`: the VIB has no iUncached pointers, the kernel reads through NULL --
+  the 4 MiB identity window at linear 0 is still mapped, so it reads the BIOS IVT. The variant must provide per-CPU
+  uncached blocks (or the identity window must go after boot).
+- `Could not read initial system time` -- the variant's RTC is a stub (adaptation-x64's CMOS RTC code ports as is).
+
 ## Next steps
+0. System tick: the 2010 nkernsmp/x86 expects the local-APIC timer driven by the variant (ncirq / nctimer); port
+   adaptation-x64's xk_irq.cpp tick + PIT calibration (32-bit: only TUint64 arithmetic and asm differ).
 
 1. The 32-bit bootstrap: the 2010 one is MASM (`kernel/x86/boot*.asm`). Port its logic (or adapt the amd64
    `xboot.cpp` of adaptation-x64 to 2-level/PAE paging) to build the super page, the page tables at the flexible

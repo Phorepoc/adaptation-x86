@@ -37,7 +37,7 @@ CXX="g++ -m32 -march=i686 -masm=intel -ffreestanding -fno-pic -fno-pie -fno-stac
      -fno-exceptions -fno-rtti -fno-lifetime-dse -fno-strict-aliasing -fno-delete-null-pointer-checks \
      -w -mgeneral-regs-only -O2 -fno-builtin -fno-tree-loop-distribute-patterns -fno-use-cxa-atexit"
 DEFS="-D__CPU_X86 -D__X86__ -D__GCC32__ -D__EPOC32__ -D__SYMBIAN32__ -D__KERNEL_MODE__ -D__IN_KERNEL__ -D_UNICODE \
-      -D__SMP__ -DMONITOR_THREAD_CPU_TIME -D__MEMMODEL_FLEXIBLE__ -DMM_FLEXIBLE"
+      -D__SMP__ -DMONITOR_THREAD_CPU_TIME -D_DEBUG -D__EARLY_DEBUG__ -DXBOOT_TRACE_MASK=${TRACE:-0x80000002} -D__MEMMODEL_FLEXIBLE__ -DMM_FLEXIBLE"
 MM="-I $EKA/include/memmodel/epoc/flexible -I $EKA/memmodel/epoc/flexible -I $EKA/memmodel/epoc/flexible/mmu \
     -I $EKA/include/memmodel/epoc/mmubase -I $EKA/memmodel/epoc/mmubase"
 INCS="-I $EKA/nkernsmp/x86 -I $EKA/include/nkernsmp -I $EKA/include/nkernsmp/x86 -I $EKA/include -I $EKA/include/kernel \
@@ -65,20 +65,21 @@ $(cd "$EKA" && ls memmodel/epoc/*.cpp memmodel/epoc/flexible/*.cpp memmodel/epoc
 for tu in $TUS; do
   case "$tu" in kernel/x86/cmon*|kernel/x86/[dlvx]_entry*|kernel/crash*|kernel/smon*|kernel/kdebug.cpp|kernel/array_eabi.cpp|*monitor.c*|*/ncmonitor.c*|kernel/x86/boot*|nkernsmp/x86/nk_entry*) continue;; esac
   [ -n "${ONLY:-}" ] && ! echo "$tu" | grep -Eq "$ONLY" && continue
-  cc "$OBJ/k" "" "$EKA/$tu"
+  f=""
+  # GCC 2.9x did not check access in this _DEBUG-only friend use (DPager::iDebugFailContext)
+  case "$tu" in */mpager.cpp) f="-fno-access-control";; esac
+  cc "$OBJ/k" "$f" "$EKA/$tu"
 done
 echo "compiled in $(( $(date +%s) - t0 )) s, $fails failures"
 [ "$fails" = 0 ] || { [ "${KEEP_GOING:-0}" = 1 ] || exit 1; }
 ld -m elf_i386 -r -o "$KOUT/kernel.o" "$OBJ"/k/*.o 2>"$KOUT/ldr.log" && echo "kernel.o: $(stat -c %s "$KOUT/kernel.o") bytes"
 
-echo "[board] Multiboot entry + link"
-B="$HERE/os/kernel/x86"; mkdir -p "$OBJ/b"
-gcc -m32 -c "$B/boot.S" -o "$OBJ/b/boot.o" || exit 1
-$CXX $DEFS -c "$B/board/xk_entry.cpp" -o "$OBJ/b/xk_entry.o" || exit 1
-# Stage 1: the kernel object is linked in, its board-side references not resolved yet (the list goes to undef.txt)
-ld -m elf_i386 -o "$KOUT/undef-probe.elf" -T "$B/ekern.lds" "$OBJ"/b/*.o "$KOUT/kernel.o" $(gcc -m32 -print-libgcc-file-name) 2>&1 \
-  | grep -o "undefined reference to .*" | sort -u > "$KOUT/undef.txt"
-echo "unresolved kernel symbols: $(wc -l < "$KOUT/undef.txt") (undef.txt)"
-ld -m elf_i386 -n -T "$B/ekern.lds" -Map "$KOUT/ekern.map" -o "$KOUT/ekern.elf" "$OBJ"/b/*.o \
-   --whole-archive "$KOUT/kernel.o" --no-whole-archive $(gcc -m32 -print-libgcc-file-name) --unresolved-symbols=ignore-all || exit 1
+echo "[board] Multiboot entry, bootstrap, variant + link"
+B="$HERE/os/kernel/x86"; mkdir -p "$OBJ/b"; rm -f "$OBJ"/b/*
+gcc -m32 -c "$B/boot.S" -o "$OBJ/b/boot.o" && gcc -m32 -c "$B/board/xk_glue.S" -o "$OBJ/b/xk_glue.o" || exit 1
+cc "$OBJ/b" "" "$B/xboot.cpp"
+cc "$OBJ/b" "" "$B/board/xk_variant.cpp"
+[ "$fails" = 0 ] || exit 1
+LIBGCC=$(gcc -m32 -print-libgcc-file-name)
+ld -m elf_i386 -n -T "$B/ekern.lds" -Map "$KOUT/ekern.map" -o "$KOUT/ekern.elf" "$OBJ"/b/*.o "$KOUT/kernel.o" "$LIBGCC"    2>"$KOUT/ld.log" || { grep -o "undefined reference to .*" "$KOUT/ld.log" | c++filt | sort -u | head -60; grep -v "undefined" "$KOUT/ld.log" | head; exit 1; }
 echo "ekern.elf: $(stat -c %s "$KOUT/ekern.elf") bytes"
