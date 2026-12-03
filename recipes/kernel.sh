@@ -77,8 +77,11 @@ ld -m elf_i386 -r -o "$KOUT/kernel.o" "$OBJ"/k/*.o 2>"$KOUT/ldr.log" && echo "ke
 echo "[board] Multiboot entry, bootstrap, variant + link"
 B="$HERE/os/kernel/x86"; mkdir -p "$OBJ/b"; rm -f "$OBJ"/b/*
 gcc -m32 -c "$B/boot.S" -o "$OBJ/b/boot.o" && gcc -m32 -c "$B/board/xk_glue.S" -o "$OBJ/b/xk_glue.o" || exit 1
+# ROMSECT=<romsect.bin>: the prelinked ROM section (Z: + efile.exe as the secondary); unset = minisec
+gcc -m32 ${ROMSECT:+-DROMSECT_BIN="\"$ROMSECT\""} -c "$B/board/xk_uimage.S" -o "$OBJ/b/xk_uimage.o" || exit 1
 cc "$OBJ/b" "" "$B/xboot.cpp"
 cc "$OBJ/b" "" "$B/board/xk_variant.cpp"
+cc "$OBJ/b" "" "$B/board/xk_display.cpp"
 cc "$OBJ/b" "-fno-stack-protector" "$B/board/xk_minisec.cpp"
 cc "$OBJ/b" "-DKernelModuleEntry=XkExstartEntry -DInitExtension=XkExstartInit" "$EKA/kernel/exstart.cpp"
 [ "$fails" = 0 ] || exit 1

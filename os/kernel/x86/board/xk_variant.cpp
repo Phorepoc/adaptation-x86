@@ -202,8 +202,11 @@ extern "C" TAny* XkVariantInitialise(TInt aMode)
 	return NULL;
 	}
 
-extern "C" TInt XkExtensionEntry(TInt)
+void XkStartDisplay();						// xk_display.cpp
+extern "C" TInt XkExtensionEntry(TInt aReason)
 	{
+	if (aReason == KModuleEntryReasonExtensionInit1)
+		XkStartDisplay();
 	return KErrNone;
 	}
 
