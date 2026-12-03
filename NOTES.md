@@ -251,3 +251,15 @@ system tick stays the PIT on CPU 0 (the 2010 design; the amd64 board's per-CPU A
 such timer). The board now MEASURES the block's clocks instead of nominal values (xk_variant.cpp CalibrateClocks: one
 10 ms PIT channel-2 gate counts the APIC timer and the TSC): QEMU TCG -smp 4 reports APIC input 1004019200 Hz, TSC
 1995662 kHz; all CPUs online, eshell runs.
+
+## Stage 12 -- the S^3 UI closure with --arch i686 (2026-12-03)
+
+`build_mmp_x32.py --arch i686 --all` after the package pipeline's prep (epoc32_export --all, mbg --all,
+build_mmp --rsc --all, casefix --all, --rsc again): **1847 components, 1830 images written, 10 failed**
+(estlib, libc, libstdcpp, memman -- Open C/STLport on IA-32: size_t/time_t, "no long long type"; browserlauncher,
+podcastengine, bt_v2, mbufmgrimpl, comsdbgsvr -- logging/debug macros; pheeh -- lld wants __stack_chk_fail_local).
+First pass, before the fixes: 766 written / 1074 failed, almost all missing headers because the export had aborted.
+pdk fixes (fix/i686-userland): i686 DLLs link up_dll_tls/up_dll_file (Dll::Tls was an unimpl stub in 29 images);
+casefix skips a link name the build file system cannot hold (a backslash name on an NTFS bind mount aborted the
+whole export). Remaining link stubs are mostly providers among the 10 failures. Not yet: the BOOT=ssm ROM, the
+framebuffer display HAL and the PS/2 mouse on this board.
