@@ -63,7 +63,7 @@ nkern/nklib.cpp nkernsmp/nkern.cpp nkernsmp/nkerns.cpp nkernsmp/sched.cpp nkerns
 $(cd "$EKA" && ls memmodel/epoc/*.cpp memmodel/epoc/flexible/*.cpp memmodel/epoc/flexible/mmu/*.cpp \
   memmodel/epoc/mmubase/kblockmap.cpp memmodel/epoc/mmubase/ramalloc.cpp memmodel/epoc/mmubase/defragbase.cpp)"
 for tu in $TUS; do
-  case "$tu" in kernel/x86/cmon*|kernel/x86/[dlvx]_entry*|kernel/crash*|kernel/smon*|kernel/kdebug.cpp|kernel/array_eabi.cpp|*monitor.c*|*/ncmonitor.c*|kernel/x86/boot*|nkernsmp/x86/nk_entry*) continue;; esac
+  case "$tu" in kernel/exstart.cpp|kernel/x86/cmon*|kernel/x86/[dlvx]_entry*|kernel/crash*|kernel/smon*|kernel/kdebug.cpp|kernel/array_eabi.cpp|*monitor.c*|*/ncmonitor.c*|kernel/x86/boot*|nkernsmp/x86/nk_entry*) continue;; esac
   [ -n "${ONLY:-}" ] && ! echo "$tu" | grep -Eq "$ONLY" && continue
   f=""
   # GCC 2.9x did not check access in this _DEBUG-only friend use (DPager::iDebugFailContext)
@@ -79,6 +79,8 @@ B="$HERE/os/kernel/x86"; mkdir -p "$OBJ/b"; rm -f "$OBJ"/b/*
 gcc -m32 -c "$B/boot.S" -o "$OBJ/b/boot.o" && gcc -m32 -c "$B/board/xk_glue.S" -o "$OBJ/b/xk_glue.o" || exit 1
 cc "$OBJ/b" "" "$B/xboot.cpp"
 cc "$OBJ/b" "" "$B/board/xk_variant.cpp"
+cc "$OBJ/b" "-fno-stack-protector" "$B/board/xk_minisec.cpp"
+cc "$OBJ/b" "-DKernelModuleEntry=XkExstartEntry -DInitExtension=XkExstartInit" "$EKA/kernel/exstart.cpp"
 [ "$fails" = 0 ] || exit 1
 LIBGCC=$(gcc -m32 -print-libgcc-file-name)
 ld -m elf_i386 -n -T "$B/ekern.lds" -Map "$KOUT/ekern.map" -o "$KOUT/ekern.elf" "$OBJ"/b/*.o "$KOUT/kernel.o" "$LIBGCC"    2>"$KOUT/ld.log" || { grep -o "undefined reference to .*" "$KOUT/ld.log" | c++filt | sort -u | head -60; grep -v "undefined" "$KOUT/ld.log" | head; exit 1; }

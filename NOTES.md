@@ -1,6 +1,36 @@
 # adaptation-x86 bring-up notes
 
-## State (2026-12-03, stage 2): the 2010 kernel boots to its null thread
+## State (2026-12-03, stage 3): tick running, a ring-3 process prints on COM1
+
+`qemu-system-i386 -m 256 -kernel ekern.elf` (90 s run, KBOOT trace on):
+
+    K:NKII: ID=02 F=00000002 V=032 HWID=00000002   (the PIT tick, IOAPIC pin 2, vector 0x32)
+    0:Read initial system time / s2000=849630220     (the CMOS clock, real date)
+    0:xk: tick bind -> ... / xk: tick enable -> 0
+    0:CPU n: iUncached=c80011xx -> 00000000 ...      (per-CPU blocks, no NULL read)
+    0:Secondary created
+    0:[USERLAND] hello from ring 3 (i686): cs=0000001b sp=00403fc0
+    0:[USERLAND] fast exec NTickCount=00000047  slow exec ThreadId(current)=0000000a
+    0:[USERLAND] spun in ring 3 for ticks=000003e8   (1000 ticks = 1 s taken from user mode)
+    0:[USERLAND] done -- parking in Exec::WaitForAnyRequest
+    0:Resumed secondary / Null thread running... / Null calling Idle()
+
+What stage 3 added (board/xk_variant.cpp, board/xk_minisec.cpp, xboot.cpp):
+- System tick: the PIT at 1 kHz on ISA IRQ 0 = IOAPIC pin 2, through the 2010 NIrq layer (NKern::InterruptInit /
+  InterruptBind / InterruptEnable); X86::SetIrqHandler(XkIrqDispatch) maps vectors >= 0x30 to NIrq ids; the ISR calls
+  NTimerQ::Tick. The local-APIC timer stays the nanokernel's own (timeslicing, TIMESLICE_VECTOR). The adaptation-x64
+  xk_irq.cpp tick was not needed as such: on i686 the 2010 nkern does the APIC side itself.
+- The identity window (PDE 0) is unmapped in Init1; TSubScheduler::iUncached gets per-CPU blocks (only nk_bal's
+  KBOOT trace reads it; with NULL it faulted at FAR=0x0c once the window was gone).
+- The CMOS RTC from adaptation-x64 (read/write + Kern::SetInitialTimeHandler).
+- exstart (kernel/exstart.cpp, KernelModuleEntry -> XkExstartEntry, its DFC re-bound to the supervisor queue) as a
+  second extension, and the secondary efile.exe record pointing at minisec in the ROM's .utext (EXE, data base
+  KUserLocalDataBase, 8 KiB stack). minisec uses the 2010 exec ABI directly (int 0x20/0x21, eax/ecx/edx).
+
+Next: a real ROM (pdk rombuild with R_386 relocations, euser -m32 with the 2010 euser/epoc/x86 .cia), efile.exe +
+estart, then the text shell; board drivers (UART LDD/PDD, ATA, keyboard, display) from adaptation-x64; SMP APs.
+
+## Stage 2 (2026-12-03): the 2010 kernel boots to its null thread
 
 `ekern.elf` (Multiboot v1) in `qemu-system-i386 -m 256 -kernel ekern.elf`: the bootstrap (`os/kernel/x86/xboot.cpp`,
 2-level IA-32 paging, the flexible model's 32-bit layout) builds the address space, super page, CPU page GDT and ROM
@@ -14,8 +44,7 @@ header, turns paging on and calls `_E32Startup`. The 2010 kernel's own boot trac
     0:A::Init3 / Starting kernel extensions (xext) / DPager::InitCache / InitLB / StartPeriodicBalancing
     0:Null thread running... / Null calling Idle()
 
-It stops there, as expected for this stage: there is no system tick (the variant's Init3 starts no timer), no
-secondary process (no exstart extension, no ROM section / efile.exe), one CPU.
+(Stage 2 stopped there: no tick, no secondary process. Both done in stage 3.)
 
 Variant: `board/xk_variant.cpp` -- the minimal Asic (cold reset, nominal 1 GHz VIB, MsTickPeriod 1000, no HAL).
 

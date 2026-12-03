@@ -44,6 +44,10 @@ SECTIONS
 		{
 		__code_base = .;
 		*(.text .text.*)
+		. = ALIGN(0x1000);
+		__utext_base = .;			/* ring-3 XIP code: the ROM secondary (board/xk_minisec.cpp) */
+		*(.utext)
+		__utext_end = .;
 		} >ROMV
 	.rodata ALIGN(32) : AT(__rom_phys + (ADDR(.rodata) - __rom_lin))
 		{

@@ -32,6 +32,9 @@ void _E32Startup(TLinAddr aRomHeader, TLinAddr aSuperPage);
 TAny* XkVariantInitialise(TInt aMode);							// board/xk_variant.cpp
 TInt XkVariantEntry(TInt aReason);
 TInt XkExtensionEntry(TInt aReason);
+TInt XkExstartShim(TInt aReason);								// board/xk_variant.cpp -> kernel/exstart.cpp
+void XkMinisecEntry();											// board/xk_minisec.cpp, ring 3
+extern char __utext_base[], __utext_end[];
 void kmain(TUint32 aMultibootInfo);
 }
 #define SYMVAL(s)	((TUint32)(TLinAddr)(s))
@@ -219,6 +222,10 @@ extern "C" void kmain(TUint32 aMultibootInfo)
 		TUint32				iVariantExports[1];
 		TRomEntry			iExtensionEntry; TUint8 iPad4[32];
 		TRomImageHeader		iExtension;
+		TRomEntry			iExstartEntry;	TUint8 iPad5[32];
+		TRomImageHeader		iExstart;
+		TRomEntry			iSecondaryEntry; TUint8 iPad6[32];
+		TRomImageHeader		iSecondary;
 		TRomRootDirectoryList iRootList;
 		TRomDir				iRootDir;		TUint8 iPad3[32];
 		};
@@ -287,6 +294,37 @@ extern "C" void kmain(TUint32 aMultibootInfo)
 	rec.iExtensionEntry.iAddressLin = REC_LIN(iExtension);
 	rec.iExtensionEntry.iNameLength = 4;
 	{ const char* n="xext"; for (TInt i=0;i<4;++i) rec.iExtensionEntry.iName[i<<1]=(TUint8)n[i]; }
+
+	x.iNextExtension = REC_LIN(iExstartEntry);
+
+	// The second extension = the real exstart: it creates + resumes the secondary process.
+	TRomImageHeader& xs = rec.iExstart;
+	xs.iUid1 = 0x10000079u;
+	xs.iEntryPoint = SYMVAL(XkExstartShim);
+	xs.iFlags = KRomImageFlagExtension;
+	xs.iS.iCaps[0] = 0xFFFFFFFFu;  xs.iS.iCaps[1] = 0xFFFFFFFFu;
+	xs.iHardwareVariant = 0x01000000u;
+	rec.iExstartEntry.iAddressLin = REC_LIN(iExstart);
+	rec.iExstartEntry.iNameLength = 7;
+	{ const char* n="exstart"; for (TInt i=0;i<7;++i) rec.iExstartEntry.iName[i<<1]=(TUint8)n[i]; }
+
+	// The secondary (efile.exe's slot): minisec, the ring-3 program in the ROM's .utext.
+	TRomImageHeader& u = rec.iSecondary;
+	u.iUid1 = 0x1000007Au;										// EXE
+	u.iEntryPoint = SYMVAL(XkMinisecEntry);
+	u.iCodeAddress = SYMVAL(__utext_base);
+	u.iCodeSize = u.iTextSize = SYMVAL(__utext_end)-SYMVAL(__utext_base);
+	u.iDataBssLinearBase = KUserLocalDataBase;
+	u.iHeapSizeMin = 0x1000;  u.iHeapSizeMax = 0x100000;  u.iStackSize = 0x2000;
+	u.iPriority = EPriorityHigh;
+	u.iS.iCaps[0] = 0xFFFFFFFFu;  u.iS.iCaps[1] = 0xFFFFFFFFu;
+	u.iHardwareVariant = 0x01000000u;
+	rec.iSecondaryEntry.iSize = u.iCodeSize;
+	rec.iSecondaryEntry.iAddressLin = REC_LIN(iSecondary);
+	rec.iSecondaryEntry.iNameLength = 9;
+	{ const char* n="efile.exe"; for (TInt i=0;i<9;++i) rec.iSecondaryEntry.iName[i<<1]=(TUint8)n[i]; }
+	rh.iSecondaryFile = REC_LIN(iSecondaryEntry);
+	Trace("secondary = minisec, entry", u.iEntryPoint);
 
 	rec.iRootList.iNumRootDirs = 1;
 	rec.iRootList.iRootDir[0].iHardwareVariant = 0x01000000u;
