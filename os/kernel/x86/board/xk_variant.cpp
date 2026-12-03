@@ -200,6 +200,37 @@ extern "C" TInt XkVariantEntry(TInt)
 	return 1;						// bit 0: also call VariantInitialise(1) -> the interface block
 	}
 
+
+// The clocks in the variant interface block, measured: the 2010 IA-32 SMP kernel runs each CPU's local-APIC timer
+// (divide-by-128, ncirq.cpp NIrq::HwInit1/HwInit2AP) as its timeslice timer, scaled by iMaxTimerClock, and reads the
+// TSC as its timestamp at iTimestampFreq. One 10 ms gate of PIT channel 2 (speaker gate, no interrupt) counts both on
+// the boot CPU; the other CPUs share the bus and TSC clocks (iTimerFreqR / iCpuFreqR NULL = ratio 1).
+static void CalibrateClocks(TUint32& aApicInHz, TUint64& aTscHz)
+	{
+	const TLinAddr KApic = 0xFEE00000u;
+	volatile TUint32* sivr = (volatile TUint32*)(KApic + 0xF0);
+	volatile TUint32* lvt = (volatile TUint32*)(KApic + 0x320);
+	volatile TUint32* icr = (volatile TUint32*)(KApic + 0x380);
+	volatile TUint32* ccr = (volatile TUint32*)(KApic + 0x390);
+	volatile TUint32* dcr = (volatile TUint32*)(KApic + 0x3E0);
+	*sivr = *sivr | 0x100;							// software-enable (HwInit1 writes it again)
+	*dcr = 10;										// divide by 128, as the kernel uses it
+	*lvt = 0x10000;									// masked one-shot
+	const TUint32 pit = 1193182 / 100;				// 10 ms
+	outb(0x61, (inb(0x61) & ~0x02) | 0x01);			// gate on, speaker off
+	outb(0x43, 0xB0);								// channel 2, lo/hi, mode 0
+	outb(0x42, (TUint8)pit); outb(0x42, (TUint8)(pit >> 8));
+	TUint32 lo0, hi0, lo1, hi1;
+	*icr = 0xFFFFFFFFu;
+	__asm__ __volatile__("rdtsc" : "=a"(lo0), "=d"(hi0));
+	while (!(inb(0x61) & 0x20))						// OUT2 goes high at terminal count
+		{}
+	__asm__ __volatile__("rdtsc" : "=a"(lo1), "=d"(hi1));
+	const TUint32 counted = 0xFFFFFFFFu - *ccr;
+	*icr = 0;
+	aApicInHz = counted * 128u * 100u;
+	aTscHz = ((((TUint64)hi1 << 32) | lo1) - (((TUint64)hi0 << 32) | lo0)) * 100u;
+	}
 extern "C" TAny* XkVariantInitialise(TInt aMode)
 	{
 	if (aMode==0)
@@ -208,9 +239,12 @@ extern "C" TAny* XkVariantInitialise(TInt aMode)
 		{
 		TheVib.iVer = 0;
 		TheVib.iSize = sizeof(SVariantInterfaceBlock);
-		TheVib.iMaxCpuClock = UI64LIT(1000000000);
-		TheVib.iTimestampFreq = 1000000000u;
-		TheVib.iMaxTimerClock = 128*1000;
+		TUint32 apicHz; TUint64 tscHz;
+		CalibrateClocks(apicHz, tscHz);
+		TheVib.iMaxCpuClock = tscHz;
+		TheVib.iTimestampFreq = (TUint32)tscHz;
+		TheVib.iMaxTimerClock = apicHz;
+		__KTRACE_OPT(KBOOT, Kern::Printf("xk: local APIC timer input %u Hz, TSC %u kHz", apicHz, (TUint32)(tscHz / 1000)));
 		return &TheVib;
 		}
 	return NULL;
