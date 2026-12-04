@@ -186,7 +186,7 @@ public:
 	virtual TInt SystemTimeInSecondsFrom2000(TInt& aTime)	{ return RtcRead(aTime); }
 	virtual TInt SetSystemTimeInSecondsFrom2000(TInt aTime)	{ return RtcWrite(aTime); }
 	virtual TUint32 NanoWaitCalibration()					{ return 1000; }		// ps per K::DoNanoWait pass: nominal
-	virtual TInt VariantHal(TInt, TAny*, TAny*)				{ return KErrNotSupported; }
+	virtual TInt VariantHal(TInt aFunction, TAny* a1, TAny* a2);
 	virtual TPtr8 MachineConfiguration()					{ return TPtr8(iConfig, sizeof(iConfig), sizeof(iConfig)); }
 private:
 	TUint8 iConfig[64];
@@ -194,6 +194,45 @@ private:
 
 static DXkVariant TheVariant;
 static SVariantInterfaceBlock TheVib;
+
+// EHalGroupVariant (the amd64 board's): EVariantHalVariantInfo is the one UserHal::MachineInfo() requires ("must always
+// be implemented!", us_exec.cpp) -- FBSERV (CFontStore::ConstructL) leaves KErrNotSupported and panics without it, a
+// system-critical death (KERN 4). Machine UID as the Syborg ASSP; the clock is the measured TSC rate.
+TInt DXkVariant::VariantHal(TInt aFunction, TAny* a1, TAny*)
+	{
+	switch (aFunction)
+		{
+	case EVariantHalVariantInfo:
+		{
+		TVariantInfoV01Buf infoBuf;
+		TVariantInfoV01& info = infoBuf();
+		const TUint clockKHz = TheVib.iMaxCpuClock ? (TUint)(TheVib.iMaxCpuClock / 1000) : 1000000;
+		info.iRomVersion = Epoc::RomHeader().iVersion;
+		info.iMachineUniqueId = TInt64(0x10005152) << 32;
+		info.iLedCapabilities = 0;
+		info.iProcessorClockInKHz = clockKHz;
+		info.iSpeedFactor = clockKHz / 25;
+		Kern::InfoCopy(*(TDes8*)a1, infoBuf);
+		return KErrNone;
+		}
+	case EVariantHalDebugPortSet:
+		{
+		TUint32 port = (TUint32)a1;
+		if (port != 0 && port != (TUint32)KNullDebugPort)
+			return KErrNotSupported;
+		Kern::SuperPage().iDebugPort = port;
+		return KErrNone;
+		}
+	case EVariantHalDebugPortGet:
+		{
+		TUint32 port = Kern::SuperPage().iDebugPort;
+		kumemput32(a1, &port, sizeof(port));
+		return KErrNone;
+		}
+	default:
+		return KErrNotSupported;
+		}
+	}
 
 extern TUint32 XkTscPerMs;				// xk_fb.cpp (the display flusher's clock)
 extern "C" TInt XkVariantEntry(TInt)
