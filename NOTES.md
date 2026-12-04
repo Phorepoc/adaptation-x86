@@ -298,3 +298,16 @@ Next: the framebuffer display HAL + PS/2 mouse from adaptation-x64, the BOOT=ssm
 - Boot (`-m 512 -smp 2`, fresh FAT32 C:): SSM runs (the fake modem TSY answers requests), then
   `FAULT: KERN 0x00000004` after a `2000F8EF:00000001` line; the screen is still black: docs/ssm-fault-i686.png.
   Next: decode that fault (which thread / process, KERN 4) against the x32 image's same boot.
+
+## Stage 15 -- past FBSERV and WSERV
+
+- KERN 4 = ESystemThreadPanic: `fbserv.exe::!Fontbitmapserver Panic FBSERV -15` (TRACE=0x80000000 = KPANIC
+  only). A LEAVE_TRACE euser showed CFontStore::ConstructL leaving -5 at `UserHal::MachineInfo`: this variant had no
+  EHalGroupVariant. Now it answers EVariantHalVariantInfo (+ debug port get/set), as the amd64 board's.
+- Next: `WSERV-INTERNAL 13` (EWsPanicFailedToInitialise, nonnga screen.cpp:1022): the generic draw device allows
+  no 90-degree rotation (wsini mode 2). The pc board's registry swaps scdv for the OMAP draw device with its own
+  scnew.cpp (adaptation-pc os/src/phescdv). With that registry in the layer view (locally its catalogue_get
+  extension commented out: the catalogue layer is not built here) WSERV starts and the screen turns white:
+  docs/ssm-white-i686.png. (phesvgatest does not compile for i686; not in the ROM.)
+- Now: `sqlsrv.exe::!SQL Server` takes a page fault at EIP=6257097a (a bogus return / call target, EBP=0000013f),
+  KERN-EXEC 3; tzserver then dies -2, AknSkins finds no skin, and SSM ends in `FAULT: Power Management 0`.
