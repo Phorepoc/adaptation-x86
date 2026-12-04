@@ -278,3 +278,23 @@ header lookups -- gone in the volume, no extra -D needed. Fixes (core / pdk `fix
 - pdk: `-D__NO_ALLOC_DECLARATIONS__` on uc_dll.cpp for own_new components (libstdcpp duplicate new/delete);
 - core registry: memman `-Ui386` (fast_malloc's AT&T asm vs -masm=intel).
 Next: the framebuffer display HAL + PS/2 mouse from adaptation-x64, the BOOT=ssm ROM.
+
+## Stage 14 -- framebuffer, PS/2 mouse, the BOOT=ssm UI ROM
+
+- `--all` re-run in `build-i686v`: 1840 written, 0 failed (+ 7 data-only components).
+- Display: the amd64 board's display HAL (`xk_display.cpp`, renamed X64 -> Xk). The image is Multiboot v1 from QEMU
+  `-kernel` (no GRUB framebuffer), so `xk_fb.cpp` finds the Bochs VBE adapter on PCI (1234:1111 / 80ee:beef, BAR0)
+  and sets a 32 bpp DISPI mode into the same super-page words (`KXkSuperFb*`); no VMware SVGA (stubs).
+  `XKDISP="-DXK_SCREEN_W=360 -DXK_SCREEN_H=640 -DXK_SCALE=1"` = the phone screen. eshell renders through
+  CScreenDriverTemplate: docs/eshell-framebuffer-i686.png.
+- Input: the amd64 board's i8042 driver (keyboard + PS/2 mouse + the software cursor) over an `XkInterrupt` shim
+  (`xk_interrupt.h`, NIrq on IOAPIC pins 1/12); the absolute pointers (VMMDev/vmmouse) are stubs so far:
+  docs/eshell-mouse-i686.png (`dir` typed, cursor moved by `mouse_move`).
+- Board data: the PC board files come from the adaptation-pc layer (`PHOREPOC_ADAPTATIONS=adaptation-x86:<pc os/>`),
+  as on x32; its registry is left out (it EXTENDs components of layers not built here).
+- ROM: pdk `make_phorepoc_rom.sh` ARGS_ONLY=1 BOOT=ssm ROM_ARCH=i686 (1740 images, the pc board's CED-built CommsDat)
+  + the i686 core images, `PRUNE_UNRESOLVED=1` (7 images need mesa's libEGL/libGLES). 72 MB section; ekern.lds no
+  longer confines .uimage to the 30 MB ROMV region. TRACE=0 (KBOOT's per-page lines take minutes on serial).
+- Boot (`-m 512 -smp 2`, fresh FAT32 C:): SSM runs (the fake modem TSY answers requests), then
+  `FAULT: KERN 0x00000004` after a `2000F8EF:00000001` line; the screen is still black: docs/ssm-fault-i686.png.
+  Next: decode that fault (which thread / process, KERN 4) against the x32 image's same boot.
