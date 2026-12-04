@@ -92,7 +92,7 @@ SECTIONS
 		KEEP(*(.uimage))
 		. = ALIGN(0x1000);
 		__uimage_end = .;
-		} >ROMV
+		}									/* (no region: a full UI ROM section is far bigger than ROMV) */
 	ASSERT(__data_load + SIZEOF(.data) <= 0x80400000, "the kernel image reaches the ROM section")
 	__rom_size = __uimage_end - __rom_lin;
 
