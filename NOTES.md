@@ -311,3 +311,18 @@ Next: the framebuffer display HAL + PS/2 mouse from adaptation-x64, the BOOT=ssm
   docs/ssm-white-i686.png. (phesvgatest does not compile for i686; not in the ROM.)
 - Now: `sqlsrv.exe::!SQL Server` takes a page fault at EIP=6257097a (a bogus return / call target, EBP=0000013f),
   KERN-EXEC 3; tzserver then dies -2, AknSkins finds no skin, and SSM ends in `FAULT: Power Management 0`.
+
+## Stage 16 -- the catalogue layer; the SQL server
+
+- Layers as on x32: `PHOREPOC_ADAPTATIONS=adaptation-x86:adaptation-pc:catalogue` (catalogue at adaptation-pc's
+  board.lock pin 481b82f); adaptation-pc's registry is used whole (its OMAP draw device). `catalogue` (phestore)
+  needs its .rsg from the resource prep (not re-run yet); pheget builds.
+- pdk: i686 links now end with libgcc.a: GCC 13 calls `__udivmoddi4` / `__divmoddi4`, which the 2010 IA-32 entry
+  runtime (uc_exe/uc_dll.cia: __divdi3, __moddi3 ...) lacks; 8 images (sqlite3, sqlsrv, libc, libcrypto ...) had
+  them as link stubs.
+- sqlsrv still faults. A bring-up stack dump on user exceptions (a local, uncommitted copy of nkernsmp/x86/ncthrd.cpp)
+  shows: `sqlite3SymbianLibInit` -> `sqlite3_initialize` returns an error (not NOMEM: the -2 then returned), the
+  cleanup runs (RFs::Close, delete), CSqlServer::ConstructL leaves -2, and the thread then returns to a garbage
+  address (EBP=0000013f) -- i.e. two problems: why sqlite3_initialize fails on i686, and the leave unwinding through
+  this frame. Next: trace sqlite3_initialize's failing step (MallocInit's xInit through sqlite3_config's varargs,
+  sqlite3_os_init) and the TRAP/Leave register restore (2010 IA-32 euser) with the leave going through C frames.
