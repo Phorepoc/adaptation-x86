@@ -6,18 +6,13 @@
 // -kernel, which sets no video mode. So the board finds the Bochs VBE adapter itself (QEMU std-vga, PCI 1234:1111;
 // VirtualBox VBoxVGA, 80ee:beef): its linear framebuffer is BAR0, and the DISPI registers (0x1CE/0x1CF) set a
 // 32 bpp mode. The result goes into the super page words the display HAL reads (xk_board.h KXkSuperFb*).
-// Also here: the parts of the amd64 board the display HAL uses that this board does not have -- no VMware SVGA
-// device (XkSvga* answer "none") and XkTscPerMs (the TSC rate xk_variant.cpp measures).
+// Also here: XkTscPerMs (the TSC rate xk_variant.cpp measures). The VMware SVGA II device (VirtualBox VMSVGA,
+// 15ad:0405) keeps the Bochs DISPI registers for the boot mode; its framebuffer is BAR1, and xk_vmwsvga.cpp (the
+// amd64 board's driver) takes the mode over and reports every change to the host.
 #include <kernel/kern_priv.h>
 #include "xk_board.h"
 
 TUint32 XkTscPerMs;
-
-TBool XkSvgaProbe()																	{ return EFalse; }
-TBool XkSvgaSetMode(TInt, TInt, TInt&, TUint32&, TUint32)							{ return EFalse; }
-TBool XkSvgaUpdate(TInt, TInt, TInt, TInt)											{ return EFalse; }
-void XkSvgaStats(TUint32& aSent, TUint32& aDropped, TUint32& aFullWaits, TBool& aDrained)
-	{ aSent = aDropped = aFullWaits = 0; aDrained = ETrue; }
 
 static inline void Outl(TUint16 aPort, TUint32 aVal)	{ __asm__ __volatile__("out dx, eax" : : "d"(aPort), "a"(aVal)); }
 static inline TUint32 Inl(TUint16 aPort)				{ TUint32 v; __asm__ __volatile__("in eax, dx" : "=a"(v) : "d"(aPort)); return v; }
@@ -45,6 +40,8 @@ void XkFindFramebuffer()
 		const TUint32 id = PciRead(0, dev, 0, 0);
 		if (id == 0x11111234u || id == 0xbeef80eeu)
 			bar = PciRead(0, dev, 0, 0x10) & ~0xFu;
+		else if (id == 0x040515adu)
+			bar = PciRead(0, dev, 0, 0x14) & ~0xFu;		// VMware SVGA II: BAR0 = I/O ports, BAR1 = framebuffer
 		}
 	const TUint16 dispi = Dispi(0);
 	if (!bar || dispi < 0xB0C0 || dispi > 0xB0CF)

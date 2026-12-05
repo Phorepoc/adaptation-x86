@@ -18,6 +18,10 @@
 #include <x86.h>
 #include <apic.h>
 
+// PHOREPOC: TR selector / 8 -> this CPU's local APIC ID register (ncthrd.cpp fills it). The CPU is found with STR
+// (no exit under any hypervisor), not by reading the local APIC ID: an MMIO read VirtualBox emulates (~27700 cycles).
+extern "C" TUint32 XkTrApicId[];
+
 extern "C" __NAKED__ void NKIdle(TUint32)
 	{
 	asm("sti");
@@ -60,7 +64,7 @@ __NAKED__ void NKern::NotifyCrash(const TAny* /*a0*/, TInt /*a1*/)
 	asm("push ebp ");
 	asm("push esi ");
 	asm("mov ecx, %0": :"i" (&::CrashState)); 
-	asm("mov esi, ds:[%0]" : : "i"(X86_LOCAL_APIC_BASE + X86_LOCAL_APIC_OFFSET_ID));
+	asm("str si"); asm("movzx esi, si"); asm("shr esi, 3"); asm("mov esi, [esi*4+%0]" : : "i"(&XkTrApicId));	// PHOREPOC: the CPU from TR (its own TSS), not an APIC-ID MMIO read (a VM exit under VirtualBox)
 	asm("shr esi, 24");
 	asm("mov esi, [esi*4+%0]" : : "i"(&SubSchedulerLookupTable));
 	asm("mov eax, [ecx] ");

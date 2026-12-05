@@ -84,6 +84,7 @@ cc "$OBJ/b" "" "$B/board/xk_variant.cpp"
 # XKDISP: the display HAL's make_ekern.sh-style switches, e.g. "-DXK_SCREEN_W=360 -DXK_SCREEN_H=640 -DXK_SCALE=1"
 cc "$OBJ/b" "${XKDISP:-}" "$B/board/xk_display.cpp"
 cc "$OBJ/b" "${XKDISP:-}" "$B/board/xk_fb.cpp"
+cc "$OBJ/b" "-I $B/board" "$B/board/xk_vmwsvga.cpp"
 cc "$OBJ/b" "" "$B/board/xk_media.cpp"
 cc "$OBJ/b" "-I $EKA/drivers/locmedia -I $EKA/include/drivers -I $B/board" "$B/board/xk_ata.cpp"
 # the PC set-1 -> EPOC standard-key table, verbatim from the Syborg baseport (its header drags in Syborg classes)
