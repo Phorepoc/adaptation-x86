@@ -326,3 +326,14 @@ Next: the framebuffer display HAL + PS/2 mouse from adaptation-x64, the BOOT=ssm
   address (EBP=0000013f) -- i.e. two problems: why sqlite3_initialize fails on i686, and the leave unwinding through
   this frame. Next: trace sqlite3_initialize's failing step (MallocInit's xInit through sqlite3_config's varargs,
   sqlite3_os_init) and the TRAP/Leave register restore (2010 IA-32 euser) with the leave going through C frames.
+
+## Stage 17 -- VirtualBox: the VMware SVGA II display
+
+- The image boots in VirtualBox from a GRUB ISO (`multiboot /boot/phorepoc.elf`; the Multiboot v1 header needs no
+  video request: the board sets the mode itself). VM: 512 MB, 2 CPUs, PIIX4 IDE with the C: disk, `vmsvga`, COM1 to a
+  file -- the amd64 test VM's settings.
+- With `vboxvga` the boot stalled after the modem registered (window server never drew); with `vmsvga` the board
+  found no adapter (VGA text). Fix: the amd64 board's VMware SVGA driver (`xk_vmwsvga.cpp`), xk_fb accepts
+  15ad:0405 (framebuffer = BAR1, mode through DISPI), and `XkInterrupt` binds PCI-routed pins level-low + shared.
+  The boot then passes the old stall (raster cache, SVGA UPDATEs, display monitor).
+- Framebuffer bandwidth in VirtualBox is ~35 MB/s on both boards (amd64 too), so that number is not the cause.
