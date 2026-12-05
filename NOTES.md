@@ -337,3 +337,8 @@ Next: the framebuffer display HAL + PS/2 mouse from adaptation-x64, the BOOT=ssm
   15ad:0405 (framebuffer = BAR1, mode through DISPI), and `XkInterrupt` binds PCI-routed pins level-low + shared.
   The boot then passes the old stall (raster cache, SVGA UPDATEs, display monitor).
 - Framebuffer bandwidth in VirtualBox is ~35 MB/s on both boards (amd64 too), so that number is not the cause.
+- The second VirtualBox cost: the 2010 SMP nanokernel finds the current CPU by reading the local APIC ID (MMIO) on
+  nearly every call, and VirtualBox emulates each read (the amd64 board measured ~27700 cycles vs 173 for STR,
+  X4.23). Overlays `nkernsmp/x86/{ncsched,ncthrd,ncutilf,ncutils}.cia` replace the 22 reads with STR + a table from
+  the TSS selector to the same APIC ID register value; `ncthrd.cpp` fills it before each CPU's LTR. A 360x360 icon
+  rastered in 11.4 s before, 1.35 s after; the image boots to the home screen in VirtualBox (2 CPUs, 512 MB).
