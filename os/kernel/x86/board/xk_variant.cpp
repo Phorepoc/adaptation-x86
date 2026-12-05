@@ -294,6 +294,7 @@ extern "C" TAny* XkVariantInitialise(TInt aMode)
 void XkStartDisplay();						// xk_display.cpp
 void XkStartMedia();						// xk_media.cpp
 void XkStartKeyboard();					// xk_keyboard.cpp
+void XkStartVmwSvga();						// xk_vmwsvga.cpp
 extern "C" TInt XkExtensionEntry(TInt aReason)
 	{
 	if (aReason == KModuleEntryReasonExtensionInit1)
@@ -301,6 +302,7 @@ extern "C" TInt XkExtensionEntry(TInt aReason)
 		XkStartDisplay();
 		XkStartMedia();
 		XkStartKeyboard();
+		XkStartVmwSvga();					// logs [svga] lines (a no-op line when the device is absent)
 		}
 	return KErrNone;
 	}
